@@ -37,16 +37,18 @@ const ROLL_SERVER_HOURS_SQL = `
     players_max = EXCLUDED.players_max,
     samples     = EXCLUDED.samples`
 
-// one collection of a game = one recorded_at shared by all its servers
+// one collection of a game = one 15-minute slot. Not one recorded_at: a server listed by two games is stamped
+// with the other game's time too, and that extra stamp would count as a collection.
 const ROLL_GAME_HOURS_SQL = `
   INSERT INTO game_hourly (appid, hour, players_sum, servers_sum, players_max, samples)
-  SELECT appid, date_trunc('hour', recorded_at, 'UTC'), SUM(players), SUM(servers), MAX(players), COUNT(*)
+  SELECT appid, date_trunc('hour', slot, 'UTC'), SUM(players), SUM(servers), MAX(players), COUNT(*)
   FROM (
-    SELECT s.appid, r.recorded_at, SUM(r.players) AS players, COUNT(*) AS servers
+    SELECT s.appid, date_bin('15 minutes', r.recorded_at, '2000-01-01 00:00+00') AS slot,
+           SUM(r.players) AS players, COUNT(*) AS servers
     FROM online_raw r
     JOIN servers s ON s.id = r.server_id
     WHERE r.recorded_at >= $1 AND r.recorded_at < $2
-    GROUP BY s.appid, r.recorded_at
+    GROUP BY 1, 2
   ) collections
   GROUP BY 1, 2
   ON CONFLICT (appid, hour) DO UPDATE SET
