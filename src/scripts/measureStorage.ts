@@ -10,7 +10,7 @@ import { COMPUTE_RANKS_SQL } from '../services/rankingService'
 //   node dist/scripts/measureStorage.js > before.json
 //   node dist/scripts/measureStorage.js --server=123 --runs=5 > after.json
 
-const TABLES = ['online_records', 'server_rankings', 'servers', 'games', 'online_raw', 'online_hourly', 'online_daily', 'game_hourly']
+const TABLES = ['online_records', 'server_rankings', 'servers', 'games', 'online_raw', 'online_hourly', 'online_daily', 'game_hourly', 'server_rankings_v2']
 
 // The API queries are copied from Serverscope-BackEnd/src/servers/servers.service.ts: keep them in step by hand
 const SERVER_COLUMNS =
