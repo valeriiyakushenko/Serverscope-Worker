@@ -5,6 +5,7 @@ import cron from 'node-cron'
 import { AppDataSource } from './config/database'
 import { runCollectJob } from './jobs/collectServers'
 import { runRankingJob } from './jobs/calculateRankings'
+import { runForecastJob } from './services/forecastService'
 import { runUpdateChartsJob } from './jobs/updateGamesStats'
 import { enableStorage, runStorageJob } from './services/storageService'
 import { logger } from './logger'
@@ -12,6 +13,7 @@ import { logger } from './logger'
 const LOCK_COLLECT = 1
 const LOCK_STORAGE = 2
 const LOCK_RANKING = 3
+const LOCK_FORECAST = 4
 
 // Session-level advisory lock: skips the run if another process (or a still-running previous run) holds it.
 // Lock and unlock must go through the same connection; PostgreSQL drops the lock itself if the connection dies.
@@ -71,14 +73,20 @@ async function bootstrap(): Promise<void> {
   })
 
   cron.schedule('10 0 * * *', () => {
-    withLock(LOCK_RANKING, 'ranking', runRankingJob).catch((err: unknown) => {
-      logger.error(`Scheduled ranking job failed: ${err instanceof Error ? err.message : String(err)}`)
-    })
+    withLock(LOCK_RANKING, 'ranking', runRankingJob)
+      .catch((err: unknown) => {
+        logger.error(`Scheduled ranking job failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      // forecasts take the top-100 of today's rating v2, so they start after it, also when the ranking failed
+      .then(() => withLock(LOCK_FORECAST, 'forecast', runForecastJob))
+      .catch((err: unknown) => {
+        logger.error(`Scheduled forecast job failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
   }, { timezone: 'UTC' })
 
   // cleanup (runCleanupJob) is not scheduled: raw 15-minute points are kept until the storage schema is reworked
 
-  logger.info('Cron jobs scheduled: collect */15 * * * * (charts and storage rollups after the :00 run), rankings 10 0 * * * (UTC). Worker is running...')
+  logger.info('Cron jobs scheduled: collect */15 * * * * (charts and storage rollups after the :00 run), rankings and then forecasts 10 0 * * * (UTC). Worker is running...')
 }
 
 bootstrap().catch((err: unknown) => {
