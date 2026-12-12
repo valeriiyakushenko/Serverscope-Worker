@@ -1,0 +1,19 @@
+# Push to main = deploy: the image is built here (tests run inside the build),
+# and watchtower on the server swaps it in outside collection minutes.
+name: deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/valeriiyakushenko/serverscope-worker
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: docker build -t "$IMAGE:main" -t "$IMAGE:${{ github.sha }}" .
+      - run: docker push --all-tags "$IMAGE"
