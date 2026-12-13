@@ -1,0 +1,187 @@
+# Serverscope Worker
+
+[![deploy](https://github.com/valeriiyakushenko/Serverscope-Worker/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/valeriiyakushenko/Serverscope-Worker/actions/workflows/deploy.yml)
+![Node.js 24](https://img.shields.io/badge/Node.js-24-5FA04E?logo=nodedotjs&logoColor=white)
+![TypeScript 5](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
+![TypeORM 0.3](https://img.shields.io/badge/TypeORM-0.3-FE0803?logo=typeorm&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-image-2496ED?logo=docker&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+The Worker is a background service. Every 15 minutes it collects the list of game servers for 15 Steam games, then keeps the online history, ranks the servers once a day and forecasts online for the week ahead.
+
+It is one of the three parts of **Serverscope**: Worker · [BackEnd](https://github.com/valeriiyakushenko/Serverscope-BackEnd) (REST API) · [FrontEnd](https://github.com/valeriiyakushenko/Serverscope-FrontEnd) (website).
+
+![Players online per hour in the 15 tracked games, 18 Nov – 12 Dec 2026](docs/players-by-game.png)
+
+## How Serverscope fits together
+
+```mermaid
+flowchart LR
+    steam["Steam Web API"] -->|every 15 min| worker["<b>Worker</b><br/>collect · store · rank · forecast"]
+    worker -->|writes| db[("PostgreSQL")]
+    db -->|reads| api["BackEnd<br/>REST API"]
+    api <-->|cache · rate limits| redis[("Redis")]
+    api -->|HTTP| web["FrontEnd<br/>website"]
+
+    classDef current fill:#257de0,stroke:#1757ac,color:#ffffff
+    class worker current
+```
+
+The Worker is the only part that calls Steam and writes collected data. The BackEnd only reads those tables, and the website talks only to the BackEnd. The parts share no code: they are linked only by the database and HTTP.
+
+## What it does
+
+**Collects only servers with players, on purpose.** Steam's server list is full of fake servers that copy popular names and cannot be joined from the game. One request returns at most 10,000 servers and the API has no offset. Most fakes are always empty, so every request adds `\empty\1` ("not empty") and the Worker stores only servers with at least one player. A server missing from the answer counts as offline. We tested the full list on 18 Nov 2026. Without the filter, 8 of the 15 games hit the 10,000 limit, and DayZ alone took 94 requests and 253 s for 330,268 servers, most of them empty farms. That does not fit into a 15-minute cycle. On 11–12 Dec 2026 a collection stored 21–30 thousand servers, depending on the time of day.
+
+**Gets the full list when one game still hits the limit.** Even with only non-empty servers, Counter-Strike: Source returns 10,000. For that game the Worker splits the request into parts that do not overlap: by region, then by the most common map, then by a tag that halves the part. It stops when no part reaches the limit, or after 100 requests, and merges the answers by address. Then it drops fake-server farms: an IP with 50 or more servers, or with 20 or more servers that mostly repeat the same names. On 18 Nov 2026 this took 48 requests and 92 s. Of 120,929 servers, 120,738 on 286 IPs were farms and 191 real servers remained.
+
+**Stores the history in tiers.** Each 15-minute point is written as it arrives. After the collection at the top of each hour, the Worker rolls the points up into hours, and finished days into days:
+
+| Table | One row | Kept | Partitioned |
+|---|---|---|---|
+| `online_raw` | server × 15-minute collection | 48 hours | by day |
+| `online_hourly` | server × hour: sum, max, number of collections | 90 days | by month |
+| `online_daily` | server × UTC day | forever | — |
+| `game_hourly` | game × hour | forever | — |
+
+Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which we still write for before/after measurements, held the same 30 days of 15-minute points in 7.9 GB.
+
+**Ranks servers every day, in two ways.** At 00:10 UTC, separately for each game:
+
+- **v1** uses one day of data. $M$ is the median players per hour and $E$ the number of empty 15-minute slots. $P$ is the server's average place in the last three ratings, scaled from 1 (first) to 0 (last):
+
+```math
+\text{score}_{v1} = 0.5\cdot\frac{M}{M_{\max}} + 0.25\cdot\Bigl(1-\frac{E}{96}\Bigr) + 0.25\cdot P
+```
+
+- **v2** runs next to v1 since 10 Dec 2026 and is built to resist boosted online. $L$ is the median of daily average players over 7 days, $U$ the share of collections with players, $L_{\text{ref}}$ the 99th percentile of $L$ in the game, and $\pi$ a penalty for anomaly flags:
+
+```math
+z = \frac{\ln(1+L)}{\ln(1+L_{\text{ref}})}, \qquad \text{score}_{v2} = (0.75\,z + 0.25\,U)\,(1-\pi)
+```
+
+We tested both on Rust data from 4 Dec 2026 by inserting a fake server. A server that reports 5,000 players for one day takes 1st place in v1 and moves the rest of the top 100 by 34 places on average. In v2 it does not move at all, because boosting the median needs at least 4 days out of 7. Day to day, v2 is also steadier: recomputed on real data from 26 Nov to 4 Dec, 93% of the top 100 stayed in the top 100 the next day, against 75% in v1.
+
+**Forecasts online for 168 hours.** Right after the rating, the Worker forecasts each of the 15 games and the top 100 servers of each game by rating v2. It uses four models: seasonal naive with a daily and a weekly season (SN24, SN168), and additive Holt–Winters with the same seasons (HW24, HW168):
+
+```math
+\hat y_{T+k} = \max\bigl(0,\ \ell_T + k\,b_T + s_{(T+k) \bmod m}\bigr), \qquad m \in \{24, 168\}
+```
+
+The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204 sets. The criterion is the error of 1–24-hour forecasts, not just the next hour. An hour without a collection counts as missing data, not as zero players. Accuracy was checked with a rolling origin on data up to 10 Dec 2026: 58 forecast origins, and 30 for HW168, which needs two weeks of history. On the 7–24 h horizon for games, the MASE was 0.59 for HW168, 0.62 for SN168, 0.91 for HW24 and 1.01 for SN24. Below 1 means the model beats "same hour yesterday".
+
+![DayZ: 6-day forecast of HW168 and SN24 against the actual online](docs/forecast-dayz.png)
+
+**Does not trip over itself.** Each job runs under a PostgreSQL advisory lock, and a slot that is already collected is skipped. A second Worker on the same database or a slow previous run cannot write points twice. A failed game, rating or forecast is logged and does not stop the others.
+
+### In progress
+
+- Anomaly flags. The rules are designed, but the Worker does not compute them yet, so the v2 penalty $\pi$ is still 0.
+- Hourly forecast updates and the forecast in the API and on the website.
+- Moving the BackEnd's charts from the old flat table to the new tiers.
+
+## Schedule
+
+| When (UTC) | Job |
+|---|---|
+| every 15 min | collect all 15 games |
+| after the `:00` collection | 24-hour chart caches, then rollups and partition drops |
+| 00:10 daily | rating v1, then rating v2 |
+| right after the rating | forecasts for games and top-100 servers |
+
+## Quick start
+
+You need Node.js 24 (the version in the Docker image), PostgreSQL (we run 17) and a [Steam Web API key](https://steamcommunity.com/dev/apikey).
+
+```bash
+git clone https://github.com/valeriiyakushenko/Serverscope-Worker.git
+cd Serverscope-Worker
+npm ci
+cp .env.example .env               # fill in the database and the Steam key
+npm run build
+node dist/scripts/seedGames.js     # runs migrations, adds the 15 games
+npm start                          # first collection at the next quarter hour
+```
+
+`npm run dev` starts it with auto-restart. `npm test` builds the project and runs the unit tests for both rating formulas, the forecast models and the partition boundaries. Some tests check the code against reference calculations that are kept outside this repository. Without those files the tests are skipped.
+
+> Run one Worker per database. It applies migrations on start and collects on schedule, so point it at your own database, not a shared one.
+
+<details>
+<summary><b>Environment variables</b></summary>
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DB_HOST` | no | `localhost` | PostgreSQL host |
+| `DB_PORT` | no | `5432` | PostgreSQL port |
+| `DB_USERNAME` | yes | — | database user |
+| `DB_PASSWORD` | yes | — | database password |
+| `DB_NAME` | yes | — | database name |
+| `STEAM_API_KEY` | yes | — | Steam Web API key |
+| `NODE_ENV` | no | — | `development` logs every SQL query |
+
+</details>
+
+<details>
+<summary><b>Docker and deployment</b></summary>
+
+The image is built in two stages. The first runs `npm ci` and `npm test`, so a failing test means no image. The final image has only production dependencies and `dist/`, and runs as the `node` user with logs in `/app/logs`.
+
+```bash
+docker build -t serverscope-worker .
+docker run -d --env-file .env -v "$PWD/logs:/app/logs" serverscope-worker
+```
+
+We work in `dev`. A push to `main` is a deploy: [GitHub Actions](.github/workflows/deploy.yml) builds the image and publishes it to GitHub Container Registry. On our server, Watchtower installs the new image in minutes when no collection, rating or forecast is running.
+
+</details>
+
+<details>
+<summary><b>Tracked games</b></summary>
+
+DayZ, Rust, Arma 3, Unturned, Valheim, Enshrouded, 7 Days to Die, Hell Let Loose, Soulmask, V Rising, ARK: Survival Evolved, Garry's Mod, Counter-Strike: Source, Team Fortress 2, Counter-Strike 2. The list is in [`src/config/games.ts`](src/config/games.ts).
+
+</details>
+
+<details>
+<summary><b>Database tables</b></summary>
+
+The Worker owns the schema of the collected data. It changes only through migrations in [`src/migrations`](src/migrations), which are tracked in `worker_migrations` and applied on start.
+
+| Table | What it holds |
+|---|---|
+| `games` | the 15 games, current players and servers, last 24 hours by hour |
+| `servers` | one row per `(ip, query_port)`: name, map, players, bots, rank, online flag |
+| `online_records` | every 15-minute point (the old flat table, kept for measurements) |
+| `online_raw`, `online_hourly`, `online_daily`, `game_hourly` | the tiered history above |
+| `storage_state` | how far each tier is rolled up |
+| `server_rankings` | rating v1, one row per server per day |
+| `server_rankings_v2` | rating v2, one row per ranked server per day |
+| `forecasts` | one row per series, model and forecast time, with 168 hourly values in an array |
+
+</details>
+
+## Project structure
+
+```
+src/
+  index.ts          entry point: migrations, schedule, advisory locks
+  api/              Steam Web API client
+  config/           database connection, tracked games
+  entities/         TypeORM entities of the original tables
+  jobs/             collection, chart caches, daily rating
+  migrations/       schema changes
+  services/         parsing and saving, ratings, forecasts, tiered storage
+  scripts/          one-off tools: seeding games, storage measurements
+```
+
+## Authors
+
+- **Valerii Yakushenko** ([@valeriiyakushenko](https://github.com/valeriiyakushenko)): architecture, BackEnd, Worker, database, infrastructure, rating, forecasting
+- **Sofiia Podopryhora** ([@sofiiapodopryhora](https://github.com/sofiiapodopryhora)): design, math models, rating, forecasting
+- **Yaroslav Olefirenko** ([@fineput](https://github.com/fineput)): website, public API
+
+## License
+
+[MIT](LICENSE)
