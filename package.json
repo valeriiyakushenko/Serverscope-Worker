@@ -1,7 +1,8 @@
 {
   "name": "serverscope",
   "version": "1.0.0",
-  "description": "Steam game server data collector worker service",
+  "description": "Serverscope Worker: collects Steam game servers every 15 minutes, keeps online history, ranks servers and forecasts online",
+  "license": "MIT",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
