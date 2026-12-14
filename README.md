@@ -10,6 +10,8 @@
 
 The Worker is a background service. Every 15 minutes it collects the list of game servers for 15 Steam games, then keeps the online history, ranks the servers once a day and forecasts online for the week ahead.
 
+**Live site: [serverscope.org](https://serverscope.org)**
+
 It is one of the three parts of **Serverscope**: Worker · [BackEnd](https://github.com/valeriiyakushenko/Serverscope-BackEnd) (REST API) · [FrontEnd](https://github.com/valeriiyakushenko/Serverscope-FrontEnd) (website).
 
 ![Players online per hour in the 15 tracked games, 18 Nov – 12 Dec 2026](docs/players-by-game.png)
