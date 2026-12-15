@@ -17,21 +17,22 @@ async function updateGameCharts(now: Date): Promise<void> {
     snapshots AS (
       SELECT
         s.appid,
-        r.recorded_at,
+        -- one collection = one 15-minute slot: a server listed by two games also brings the other game's timestamp
+        date_bin('15 minutes', r.recorded_at, '2000-01-01 00:00+00') AS slot,
         SUM(r.players) AS snapshot_total
       FROM online_records r
       JOIN servers s ON s.id = r.server_id
       JOIN period ON r.recorded_at >= period.period_start
                  AND r.recorded_at <  period.period_end
-      GROUP BY s.appid, r.recorded_at
+      GROUP BY s.appid, slot
     ),
     hourly_avg AS (
       SELECT
         appid,
-        date_trunc('hour', recorded_at) AS hour,
-        AVG(snapshot_total)::int        AS avg_players
+        date_trunc('hour', slot) AS hour,
+        AVG(snapshot_total)::int AS avg_players
       FROM snapshots
-      GROUP BY appid, date_trunc('hour', recorded_at)
+      GROUP BY appid, date_trunc('hour', slot)
     ),
     game_graphs AS (
       SELECT
