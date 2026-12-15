@@ -5,7 +5,7 @@ import { Forecast, forecastSeries } from './forecast'
 import { HOUR_MS, startOfHour } from './storagePartitions'
 
 // Hours before this are a different process (gaps until 18.11, CS:S IP-farm filter on 18.11 07:00): spec 0.2
-const SERIES_START = Date.parse('2026-11-18T08:00:00Z')
+export const SERIES_START = Date.parse('2026-11-18T08:00:00Z')
 const WINDOW_HOURS = 28 * 24
 const TOP_SERVERS = 100
 const CHUNK_SIZE = 500
