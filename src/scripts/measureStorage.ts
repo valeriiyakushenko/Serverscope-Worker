@@ -12,12 +12,38 @@ import { COMPUTE_RANKS_SQL } from '../services/rankingService'
 
 const TABLES = ['online_records', 'server_rankings', 'servers', 'games', 'online_raw', 'online_hourly', 'online_daily', 'game_hourly', 'server_rankings_v2', 'forecasts']
 
-// The API queries are copied from Serverscope-BackEnd/src/servers/servers.service.ts: keep them in step by hand
+// The API queries are copied from Serverscope-BackEnd/src/servers/servers.service.ts: keep them in step by hand.
+// 'current' charts are the ones it ran on online_records, 'tiered' are the ones that replaced them
 const SERVER_COLUMNS =
   'id, ip, query_port, game_port, name, appid, map, is_secure, is_dedicated, os, region, max_players, players, rank, hourly_online, is_online, version, last_seen_at, updated_at'
 const LISTED = `appid = $1 AND last_seen_at >= NOW() - INTERVAL '5 days'`
 const SLOT_15 = (expr: string): string =>
   `date_trunc('minute', ${expr}) - (EXTRACT(MINUTE FROM ${expr})::int % 15) * INTERVAL '1 minute'`
+
+const LAST_24H_POINTS = (end: string): string => `
+  me AS (SELECT appid FROM servers WHERE id = $1),
+  slots AS (SELECT ${end} - n * INTERVAL '15 minutes' AS slot FROM generate_series(1, 96) n),
+  own AS (
+    SELECT date_bin('15 minutes', recorded_at, '2000-01-01 00:00+00') AS slot, AVG(players)::int AS players
+    FROM online_raw
+    WHERE server_id = $1 AND recorded_at >= ${end} - INTERVAL '24 hours' AND recorded_at < ${end}
+    GROUP BY 1
+  ),
+  full_hours AS (
+    SELECT hour FROM game_hourly
+    WHERE appid = (SELECT appid FROM me) AND hour >= date_trunc('hour', ${end}) - INTERVAL '24 hours' AND samples = 4
+  ),
+  game_servers AS MATERIALIZED (
+    SELECT id FROM servers WHERE appid = (SELECT appid FROM me) AND is_online AND rank > 0 ORDER BY rank LIMIT 300
+  ),
+  points AS (
+    SELECT slots.slot, own.players,
+      CASE WHEN own.slot IS NOT NULL OR f.hour IS NOT NULL THEN true
+        ELSE EXISTS (SELECT 1 FROM game_servers s JOIN online_raw r ON r.server_id = s.id
+                     WHERE r.recorded_at >= slots.slot AND r.recorded_at < slots.slot + INTERVAL '15 minutes')
+      END AS collected
+    FROM slots LEFT JOIN own ON own.slot = slots.slot LEFT JOIN full_hours f ON f.hour = date_trunc('hour', slots.slot)
+  )`
 
 interface Query {
   id: string
@@ -43,11 +69,8 @@ const QUERIES: Query[] = [
     storage: 'tiered',
     title: 'Server page: players chart, 24 hours by 15 minutes',
     params: 'server',
-    sql: `WITH slots AS (SELECT generate_series(${SLOT_15(`NOW() - INTERVAL '24 hours'`)}, ${SLOT_15('NOW()')} - INTERVAL '15 minutes', INTERVAL '15 minutes') AS slot)
-          SELECT slots.slot, COALESCE(AVG(r.players)::int, 0) AS players
-          FROM slots LEFT JOIN online_raw r ON ${SLOT_15('r.recorded_at')} = slots.slot AND r.server_id = $1
-                                           AND r.recorded_at >= NOW() - INTERVAL '25 hours'
-          GROUP BY slots.slot ORDER BY slots.slot`,
+    sql: `WITH ${LAST_24H_POINTS(`date_bin('15 minutes', NOW(), '2000-01-01 00:00+00')`)}
+          SELECT slot, CASE WHEN collected THEN COALESCE(players, 0) END AS players FROM points ORDER BY slot`,
   },
   {
     id: 'chart-30d',
@@ -65,8 +88,10 @@ const QUERIES: Query[] = [
     title: 'Server page: players chart, 30 days by hour',
     params: 'server',
     sql: `WITH slots AS (SELECT generate_series(date_trunc('hour', NOW() - INTERVAL '30 days'), date_trunc('hour', NOW()) - INTERVAL '1 hour', INTERVAL '1 hour') AS slot)
-          SELECT slots.slot, COALESCE((h.players_sum / 4.0)::int, 0) AS players
-          FROM slots LEFT JOIN online_hourly h ON h.hour = slots.slot AND h.server_id = $1
+          SELECT slots.slot, (COALESCE(h.players_sum, 0)::numeric / g.samples)::int AS players
+          FROM slots
+          LEFT JOIN game_hourly g ON g.hour = slots.slot AND g.appid = (SELECT appid FROM servers WHERE id = $1)
+          LEFT JOIN online_hourly h ON h.hour = slots.slot AND h.server_id = $1
           ORDER BY slots.slot`,
   },
   {
@@ -84,9 +109,9 @@ const QUERIES: Query[] = [
     storage: 'tiered',
     title: 'Server page: uptime chart, 24 hours by hour',
     params: 'server',
-    sql: `SELECT hour, LEAST(samples / 4.0, 1.0) AS uptime_ratio
-          FROM online_hourly
-          WHERE server_id = $1 AND hour >= date_trunc('hour', NOW()) - INTERVAL '24 hours' AND hour < date_trunc('hour', NOW())`,
+    sql: `WITH ${LAST_24H_POINTS(`date_trunc('hour', NOW())`)}
+          SELECT date_trunc('hour', slot) AS hour, COUNT(players)::numeric / NULLIF(COUNT(*) FILTER (WHERE collected), 0) AS uptime_ratio
+          FROM points GROUP BY 1 ORDER BY 1`,
   },
   {
     id: 'game-history-30d',
