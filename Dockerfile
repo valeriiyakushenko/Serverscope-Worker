@@ -5,6 +5,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 COPY tsconfig.json ./
 COPY src ./src
+COPY test-reference ./test-reference
 RUN npm test
 
 FROM node:24-alpine

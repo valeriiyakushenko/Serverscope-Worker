@@ -1,13 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { dayRules, gameEvents, robustZ, spikeFlags } from './anomaly'
 
-// Reference calculation of the rules author; it lives next to the repository, not in it (see rankingV2.test.ts)
-const REF = join(__dirname, '../../../sofia/reference')
-const skip = !existsSync(REF) && `no reference at ${REF}`
+// Reference calculation of the rules author
+const REF = join(__dirname, '../../test-reference')
 
 function csv(name: string): string[][] {
   return readFileSync(join(REF, name), 'utf8').trim().split('\n').slice(1).map((line) => line.split(','))
@@ -18,7 +17,7 @@ const close = (got: number, want: string, what: string): void => {
   assert.ok(Math.abs(got - Number(want)) <= 1e-9 * Math.max(1, Math.abs(Number(want))), `${what}: ${got} vs ${want}`)
 }
 
-test('rules a-c match the reference day', { skip }, () => {
+test('rules a-c match the reference day', () => {
   const [[, collected]] = csv('flags_input_days.csv')
   const points = new Map<number, { appid: number; groups: Array<{ players: number; maxPlayers: number; bots: number; count: number }> }>()
   for (const [id, appid, , players, bots, max] of csv('flags_input_points.csv')) {
@@ -42,7 +41,7 @@ test('rules a-c match the reference day', { skip }, () => {
   }
 })
 
-test('rule d matches the reference series', { skip }, () => {
+test('rule d matches the reference series', () => {
   const series = (name: string): Map<number, number[]> => {
     const m = new Map<number, number[]>()
     for (const [, id, y] of csv(name)) m.set(Number(id), [...(m.get(Number(id)) ?? []), Number(y)])
@@ -68,7 +67,7 @@ test('rule d matches the reference series', { skip }, () => {
   assert.deepEqual(got.sort(), want.sort())
 })
 
-test('rule d checked from a later hour gives the same flags', { skip }, () => {
+test('rule d checked from a later hour gives the same flags', () => {
   const y = csv('spike_input_servers.csv').filter(([, id]) => id === '24028').map(([, , v]) => Number(v))
   const none = y.map(() => false)
   const from = y.length - 24

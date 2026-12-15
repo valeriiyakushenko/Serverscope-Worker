@@ -1,19 +1,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { Flag, rankV2 } from './rankingV2'
 
-// Reference calculation of the rating author: one game, one day, 150 servers. It lives next to the repository,
-// not in it, so a clone without it skips the test instead of failing.
-const REF = join(__dirname, '../../../sofia/reference')
+// Reference calculation of the rating author: one game, one day, 150 servers.
+const REF = join(__dirname, '../../test-reference')
 
 function csv(name: string): string[][] {
   return readFileSync(join(REF, name), 'utf8').trim().split('\n').slice(1).map((line) => line.split(','))
 }
 
-test('matches the reference calculation', { skip: !existsSync(REF) && `no reference at ${REF}` }, () => {
+test('matches the reference calculation', () => {
   const collected = new Map(csv('rating_v2_input_days.csv').map(([day, c]) => [day, Number(c)]))
   const servers = csv('rating_v2_input_servers.csv').map(([id, flag]) => ({ serverId: Number(id), flag: (flag || undefined) as Flag | undefined }))
   const rows = csv('rating_v2_input_daily.csv').map(([id, day, p, s]) => ({ serverId: Number(id), day, playersSum: Number(p), samples: Number(s) }))
