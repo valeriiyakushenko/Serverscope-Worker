@@ -1,13 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { forecastSeries, GRID, holtWinters } from './forecast'
 
 // Reference calculation of the forecast author: Valheim, 336 hours, 24 hours ahead; the gap variant has 3 hours
-// without collection. It lives next to the repository, not in it, so a clone without it skips the test.
-const REF = join(__dirname, '../../../sofia/reference')
+// without collection.
+const REF = join(__dirname, '../../test-reference')
 
 function csv(name: string): Array<Record<string, string>> {
   const [head, ...lines] = readFileSync(join(REF, name), 'utf8').trim().split('\n')
@@ -16,7 +16,7 @@ function csv(name: string): Array<Record<string, string>> {
 }
 
 for (const name of ['forecast', 'forecast_gap']) {
-  test(`matches the reference calculation: ${name}`, { skip: !existsSync(REF) && `no reference at ${REF}` }, () => {
+  test(`matches the reference calculation: ${name}`, () => {
     assert.deepEqual(GRID, csv('forecast_grid.csv').map((r) => [Number(r.alpha), Number(r.beta), Number(r.gamma)]))
     const y = csv(`${name}_input.csv`).map((r) => (r.observed === '1' ? Number(r.y) : NaN))
     const expected = csv(`${name}_expected.csv`)
