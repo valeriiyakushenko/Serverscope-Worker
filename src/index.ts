@@ -8,6 +8,7 @@ import { runRankingJob } from './jobs/calculateRankings'
 import { runForecastJob } from './services/forecastService'
 import { runFlagsJob } from './services/anomalyService'
 import { runUpdateChartsJob } from './jobs/updateGamesStats'
+import { deleteOldEvents } from './services/eventService'
 import { enableStorage, runStorageJob } from './services/storageService'
 import { logger } from './logger'
 
@@ -68,7 +69,10 @@ async function bootstrap(): Promise<void> {
     })
       // rollups do not write servers rows, so they run after the collect lock is released:
       // a long first run (the whole history) must not make the next collection skip its slot
-      .then(() => (hourly ? withLock(LOCK_STORAGE, 'storage', runStorageJob) : undefined))
+      .then(() => (hourly ? withLock(LOCK_STORAGE, 'storage', async () => {
+        await runStorageJob()
+        await deleteOldEvents()
+      }) : undefined))
       .catch((err: unknown) => {
         logger.error(`Scheduled collect job failed: ${err instanceof Error ? err.message : String(err)}`)
       })

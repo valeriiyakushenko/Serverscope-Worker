@@ -163,6 +163,7 @@ The Worker owns the schema of the collected data. It changes only through migrat
 | `server_rankings` | rating v1, one row per server per day |
 | `server_rankings_v2` | rating v2, one row per ranked server per day |
 | `forecasts` | one row per series, model and forecast time, with 168 hourly values in an array |
+| `events` | what the API sends to webhooks: top-100 servers going offline or back online, top-10 entries, new anomalies; 7 days |
 
 </details>
 

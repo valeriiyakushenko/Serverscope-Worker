@@ -91,6 +91,7 @@ let ready = false
 export function enableStorage(): void {
   ready = true
 }
+export const storageReady = (): boolean => ready
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 

@@ -1,6 +1,7 @@
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { recordAnomalies } from './eventService'
 import { PointGroup, Rule, RULE_CLASS, SPIKE, SpikeHour, dayRules, gameEvents, robustZ, spikeFlags } from './anomaly'
 import { SERIES_START } from './forecastService'
 import { DAY_MS, HOUR_MS, startOfDay } from './storagePartitions'
@@ -174,6 +175,7 @@ async function flagDay(dayStart: Date): Promise<boolean> {
   const count = (rule: Rule): number => rows.filter((r) => r.rule === rule).length
   logger.info(`Anomaly flags for ${day}: cap ${count('cap')}, flat ${count('flat')}, bots ${count('bots')}, `
     + `spike_up ${count('spike_up')}, drop ${count('drop')}, game_anomaly ${count('game_anomaly')}`)
+  if (!failed) await recordAnomalies(day) // a failed day is computed again tomorrow and would repeat its events
   return !failed
 }
 

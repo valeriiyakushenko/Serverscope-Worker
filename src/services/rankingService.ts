@@ -3,6 +3,7 @@ import { EntityManager } from 'typeorm'
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { findTopEntered, saveEvents } from './eventService'
 import { RankRow, scoreServers } from './rankingScore'
 
 const CHUNK_SIZE = 500
@@ -186,6 +187,7 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
   logger.info(`[appid:${appid}] Inserting ${rows.length} ranking records`)
 
   const scored = scoreServers(rows)
+  const entered = await findTopEntered(appid, scored.map((r) => r.serverId))
 
   // all-or-nothing per game: the API never sees a mix of old and new ranks, and a failure keeps the previous ones
   await AppDataSource.transaction(async (manager) => {
@@ -244,6 +246,7 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
   })
 
   logger.info(`[appid:${appid}] Rankings saved`)
+  await saveEvents(entered)
 }
 
 export async function calculateDailyRankings(): Promise<void> {
