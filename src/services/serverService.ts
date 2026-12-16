@@ -4,8 +4,14 @@ import { OnlineRecord } from '../entities/OnlineRecord'
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
 import { logger } from '../logger'
 import { addPlaces, mirrorPoints } from './storageService'
+import { readTopServers, saveEvents } from './eventService'
+import { isCutShort, statusEvents } from './events'
 
 const CHUNK_SIZE = 500
+const SIZES_KEPT_MS = 65 * 60_000 // the last 4 collections: a game's turn in the slot moves by a minute or two
+
+// sizes of the last answers by appid; in memory, so the first collection after a start has nothing to compare with
+const recentSizes = new Map<number, Array<{ at: number; size: number }>>()
 
 interface ParsedServer {
   ip: string
@@ -128,8 +134,8 @@ async function markMissingOffline(appid: number, now: Date): Promise<void> {
 }
 
 // A failed request never reaches here (throws in collectGame); an empty response returns below without marking.
-// complete = the list is the whole set of non-empty servers, so a server missing from it is offline
-export async function processServers(steamServers: SteamServer[], appid: number, complete: boolean): Promise<void> {
+// fetched = the request did not reach the limit
+export async function processServers(steamServers: SteamServer[], appid: number, fetched: boolean): Promise<void> {
   if (!steamServers.length) {
     logger.info('No servers in API response, skipping processing')
     return
@@ -142,6 +148,12 @@ export async function processServers(steamServers: SteamServer[], appid: number,
 
   logger.info(`Parsed ${parsed.length}/${steamServers.length} valid servers`)
 
+  const recent = (recentSizes.get(appid) ?? []).filter((r) => r.at > now.getTime() - SIZES_KEPT_MS)
+  recentSizes.set(appid, [...recent, { at: now.getTime(), size: parsed.length }])
+  // complete = the list is the whole set of non-empty servers, so a server missing from it is offline
+  const complete = fetched && !isCutShort(parsed.length, recent.map((r) => r.size))
+  const top = await readTopServers(appid)
+
   await upsertServers(parsed)
   await insertStats(parsed, now)
   await mirrorPoints(now)
@@ -150,8 +162,10 @@ export async function processServers(steamServers: SteamServer[], appid: number,
   if (complete) {
     await markMissingOffline(appid, now)
   } else {
-    logger.warn(`Server list may be incomplete (${STEAM_API_LIMIT} limit), not marking missing servers offline`)
+    logger.warn(`Server list may be incomplete (${fetched ? 'far fewer servers than in the last hour' : `${STEAM_API_LIMIT} limit`}), not marking missing servers offline`)
   }
+
+  await saveEvents(statusEvents(appid, top, new Map(parsed.map((s) => [`${s.ip}:${s.queryPort}`, s.players])), complete))
 
   await updateGameStats(parsed, now)
 }
