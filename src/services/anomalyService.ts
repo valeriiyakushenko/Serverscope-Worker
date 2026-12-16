@@ -91,7 +91,7 @@ async function flagGame(appid: number, dayStart: Date, points: Map<number, { app
     if (d.flat) rows.push({
       type: 'server', id, rule: 'flat',
       value: { p_min: d.pMin, p_max: d.pMax, points: d.points },
-      reason: `Flat online: ${d.pMin === d.pMax ? d.pMin : `${d.pMin}–${d.pMax}`} players in all ${d.points} collections on ${day}`,
+      reason: `Flat online: ${d.pMin === d.pMax ? d.pMin : `${d.pMin}–${d.pMax}`} players in ${d.points} of ${collectedDay} collections on ${day}`,
     })
     if (d.bots) rows.push({
       type: 'server', id, rule: 'bots',
