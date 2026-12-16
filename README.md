@@ -46,6 +46,8 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 | `online_hourly` | server × hour: sum, max, number of collections | 90 days | by month |
 | `online_daily` | server × UTC day | forever | — |
 | `game_hourly` | game × hour | forever | — |
+| `map_hourly` | game × map × hour | 90 days | by month |
+| `region_hourly` | game × region × hour | forever | — |
 
 Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which we still write for before/after measurements, held the same 30 days of 15-minute points in 7.9 GB.
 
@@ -156,7 +158,7 @@ The Worker owns the schema of the collected data. It changes only through migrat
 | `games` | the 15 games, current players and servers, last 24 hours by hour |
 | `servers` | one row per `(ip, query_port)`: name, map, players, bots, rank, online flag |
 | `online_records` | every 15-minute point (the old flat table, kept for measurements) |
-| `online_raw`, `online_hourly`, `online_daily`, `game_hourly` | the tiered history above |
+| `online_raw`, `online_hourly`, `online_daily`, `game_hourly`, `map_hourly`, `region_hourly` | the tiered history above |
 | `storage_state` | how far each tier is rolled up |
 | `server_rankings` | rating v1, one row per server per day |
 | `server_rankings_v2` | rating v2, one row per ranked server per day |

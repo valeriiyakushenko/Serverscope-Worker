@@ -10,7 +10,7 @@ import { COMPUTE_RANKS_SQL } from '../services/rankingService'
 //   node dist/scripts/measureStorage.js > before.json
 //   node dist/scripts/measureStorage.js --server=123 --runs=5 > after.json
 
-const TABLES = ['online_records', 'server_rankings', 'servers', 'games', 'online_raw', 'online_hourly', 'online_daily', 'game_hourly', 'server_rankings_v2', 'forecasts']
+const TABLES = ['online_records', 'server_rankings', 'servers', 'games', 'online_raw', 'online_hourly', 'online_daily', 'game_hourly', 'server_rankings_v2', 'forecasts', 'map_hourly', 'region_hourly']
 
 // The API queries are copied from Serverscope-BackEnd/src/servers/servers.service.ts: keep them in step by hand.
 // 'current' charts are the ones it ran on online_records, 'tiered' are the ones that replaced them
@@ -51,6 +51,7 @@ interface Query {
   title: string
   sql: string
   params: 'server' | 'appid' | 'ranks'
+  table?: string // skipped while this table does not exist yet
 }
 
 const QUERIES: Query[] = [
@@ -165,6 +166,71 @@ const QUERIES: Query[] = [
           GROUP BY map HAVING COUNT(*) >= 100 ORDER BY "serverCount" DESC`,
   },
   {
+    id: 'list-search-rare',
+    storage: 'current',
+    title: 'Server list of a game: search by a rare name',
+    params: 'appid',
+    sql: `SELECT ${SERVER_COLUMNS} FROM servers WHERE ${LISTED} AND name ILIKE '%chernogorsk%'
+          ORDER BY CASE WHEN rank = 0 THEN 1 ELSE 0 END ASC, rank ASC, id ASC LIMIT 25`,
+  },
+  {
+    id: 'list-search-count',
+    storage: 'current',
+    title: 'Server list of a game: total of the search by name',
+    params: 'appid',
+    sql: `SELECT COUNT(*) FROM servers WHERE ${LISTED} AND name ILIKE '%pvp%'`,
+  },
+  {
+    id: 'regions',
+    storage: 'current',
+    title: 'Regions of a game with their server counts',
+    params: 'appid',
+    sql: `SELECT region, COUNT(*)::int AS "serverCount" FROM servers WHERE ${LISTED} GROUP BY region ORDER BY "serverCount" DESC`,
+  },
+  {
+    id: 'maps-online-7d',
+    storage: 'current',
+    title: 'Game: top maps by average online, 7 days (from server hours and the current map of each server, so approximate)',
+    params: 'appid',
+    sql: `WITH c AS (SELECT SUM(samples) AS n FROM game_hourly WHERE appid = $1 AND hour >= NOW() - INTERVAL '7 days')
+          SELECT s.map, SUM(h.players_sum)::float8 / (SELECT n FROM c) AS players
+          FROM online_hourly h JOIN servers s ON s.id = h.server_id
+          WHERE s.appid = $1 AND h.hour >= NOW() - INTERVAL '7 days'
+          GROUP BY 1 ORDER BY 2 DESC LIMIT 20`,
+  },
+  {
+    id: 'maps-online-7d',
+    storage: 'tiered',
+    title: 'Game: top maps by average online, 7 days',
+    params: 'appid',
+    table: 'map_hourly',
+    sql: `WITH c AS (SELECT SUM(n) AS n FROM (SELECT MAX(samples) AS n FROM region_hourly
+                     WHERE appid = $1 AND hour >= NOW() - INTERVAL '7 days' GROUP BY hour) hours)
+          SELECT map, SUM(players_sum)::float8 / (SELECT n FROM c) AS players
+          FROM map_hourly WHERE appid = $1 AND hour >= NOW() - INTERVAL '7 days'
+          GROUP BY 1 ORDER BY 2 DESC LIMIT 20`,
+  },
+  {
+    id: 'regions-online-7d',
+    storage: 'current',
+    title: 'Game: average online by region and hour, 7 days (from server hours and the current region of each server)',
+    params: 'appid',
+    sql: `SELECT h.hour, s.region, SUM(h.players_sum)::float8 / g.samples AS players
+          FROM online_hourly h JOIN servers s ON s.id = h.server_id
+          JOIN game_hourly g ON g.appid = s.appid AND g.hour = h.hour
+          WHERE s.appid = $1 AND h.hour >= NOW() - INTERVAL '7 days'
+          GROUP BY h.hour, s.region, g.samples ORDER BY 1, 2`,
+  },
+  {
+    id: 'regions-online-7d',
+    storage: 'tiered',
+    title: 'Game: average online by region and hour, 7 days',
+    params: 'appid',
+    table: 'region_hourly',
+    sql: `SELECT hour, region, players_sum::float8 / MAX(samples) OVER (PARTITION BY hour) AS players
+          FROM region_hourly WHERE appid = $1 AND hour >= NOW() - INTERVAL '7 days' ORDER BY 1, 2`,
+  },
+  {
     id: 'ranking',
     storage: 'current',
     title: 'Worker: daily ranking query of one game',
@@ -254,7 +320,7 @@ async function main(): Promise<void> {
 
   const queries = []
   for (const q of QUERIES) {
-    if (q.storage === 'tiered' && !existing.has('online_raw')) continue
+    if (q.storage === 'tiered' && !existing.has(q.table ?? 'online_raw')) continue
     const times: number[] = []
     let plan: { Plan: PlanNode & { 'Shared Hit Blocks': number; 'Shared Read Blocks': number; 'Actual Rows': number } } | undefined
     for (let i = 0; i < runs; i++) {

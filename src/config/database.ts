@@ -9,6 +9,7 @@ import { TieredStorage1794963600000 } from '../migrations/1794963600000-TieredSt
 import { RankingsV21796774400000 } from '../migrations/1796774400000-RankingsV2'
 import { Forecasts1796860800000 } from '../migrations/1796860800000-Forecasts'
 import { AnomalyFlags1797206400000 } from '../migrations/1797206400000-AnomalyFlags'
+import { MapRegionHourly1797292800000 } from '../migrations/1797292800000-MapRegionHourly'
 
 export const AppDataSource = new DataSource({
   type: 'postgres',
@@ -20,7 +21,7 @@ export const AppDataSource = new DataSource({
   entities: [Server, OnlineRecord, ServerRanking, Game],
   // the schema changes only through src/migrations: an edited entity file never alters a table on its own
   synchronize: false,
-  migrations: [Baseline1794960000000, TieredStorage1794963600000, RankingsV21796774400000, Forecasts1796860800000, AnomalyFlags1797206400000],
+  migrations: [Baseline1794960000000, TieredStorage1794963600000, RankingsV21796774400000, Forecasts1796860800000, AnomalyFlags1797206400000, MapRegionHourly1797292800000],
   migrationsTableName: 'worker_migrations', // "migrations" in this database belongs to the API
   logging: process.env.NODE_ENV === 'development',
 })
