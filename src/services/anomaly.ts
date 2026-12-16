@@ -10,7 +10,7 @@ export const RULE_CLASS: Record<Rule, FlagClass> = {
 
 export const RULES = {
   capRatio: 1.2, capExtra: 2, capSkipGames: [252490], engineLimit: { 240: 65, 730: 65 } as Record<number, number>,
-  capPoints: 4, flatRange: 1, botShare: 0.8, botMin: 1,
+  capPoints: 4, flatRange: 1, flatShare: 0.95, botShare: 0.8, botMin: 1,
 }
 
 export const SPIKE = {
@@ -67,7 +67,7 @@ export function dayRules(appid: number, groups: PointGroup[], collected: number)
   return {
     points, overPoints, overPlayersMax, overLimit, pMin, pMax, botShare, botsMean,
     cap: overPoints >= RULES.capPoints,
-    flat: points >= collected && pMax - pMin <= RULES.flatRange && !allFull,
+    flat: points >= RULES.flatShare * collected && pMax - pMin <= RULES.flatRange && !allFull,
     bots: botShare >= RULES.botShare && botsMean >= RULES.botMin,
   }
 }
