@@ -1,5 +1,6 @@
 import { AppDataSource } from '../config/database'
 import { logger } from '../logger'
+import { PlacePoint, PlaceTotal, placeTotals } from './placeTotals'
 import {
   DAY_MS,
   HOUR_MS,
@@ -12,7 +13,8 @@ import {
 } from './storagePartitions'
 
 // Tiered storage next to online_records: 15-minute points for 48 hours, hourly rows for 90 days, daily rows and
-// the hourly history of each game forever. Old data leaves by dropping a whole partition, never by DELETE.
+// the hourly history of each game forever, plus hourly online by map (90 days) and by region (forever).
+// Old data leaves by dropping a whole partition, never by DELETE.
 // Nothing here may break the collection: every entry point logs its own failure and returns.
 
 const RAW_KEEP_MS = 48 * HOUR_MS
@@ -69,6 +71,17 @@ const ROLL_DAYS_SQL = `
     players_max = EXCLUDED.players_max,
     samples     = EXCLUDED.samples`
 
+// One collection added to the hour of each map (region): $1 = its recorded_at, $2..$5 = the rows of placeTotals
+const addPlacesSql = (table: string, column: string, type: string): string => `
+  INSERT INTO ${table} AS t (hour, appid, ${column}, players_sum, servers_sum, players_max, samples)
+  SELECT date_trunc('hour', $1::timestamptz, 'UTC'), appid, place, players, servers, players, 1
+  FROM unnest($2::int[], $3::${type}[], $4::int[], $5::int[]) AS c (appid, place, players, servers)
+  ON CONFLICT (appid, hour, ${column}) DO UPDATE SET
+    players_sum = t.players_sum + EXCLUDED.players_sum,
+    servers_sum = t.servers_sum + EXCLUDED.servers_sum,
+    players_max = GREATEST(t.players_max, EXCLUDED.players_max),
+    samples     = t.samples + 1`
+
 const SET_STATE_SQL = `
   INSERT INTO storage_state (name, done_until) VALUES ($1, $2)
   ON CONFLICT (name) DO UPDATE SET done_until = EXCLUDED.done_until`
@@ -101,6 +114,7 @@ export async function ensurePartitions(now: Date): Promise<void> {
   try {
     await createPartitions('online_raw', dayPartitions('online_raw', now, new Date(now.getTime() + DAY_MS)))
     await createPartitions('online_hourly', monthPartitions('online_hourly', now, new Date(now.getTime() + 31 * DAY_MS)))
+    await createPartitions('map_hourly', monthPartitions('map_hourly', now, new Date(now.getTime() + 31 * DAY_MS)))
   } catch (err: unknown) {
     logger.error(`Storage: creating partitions failed: ${errorText(err)}`)
   }
@@ -115,6 +129,28 @@ export async function mirrorPoints(recordedAt: Date): Promise<void> {
     await AppDataSource.query(COPY_POINTS_SQL, [recordedAt, new Date(recordedAt.getTime() + 1)])
   } catch (err: unknown) {
     logger.error(`Storage: copying points to online_raw failed: ${errorText(err)}`)
+  }
+}
+
+// Takes the parsed answer, not the stored points: the map is lost with the next collection, so this history does not
+// depend on online_raw. A failure loses one collection of maps and regions together: samples stays lower for both,
+// so the averages of the hour stay right
+export async function addPlaces(points: PlacePoint[], recordedAt: Date): Promise<void> {
+  if (!ready) return
+  const params = (rows: PlaceTotal<string | number>[]): unknown[] => [
+    recordedAt,
+    rows.map((r) => r.appid),
+    rows.map((r) => r.place),
+    rows.map((r) => r.players),
+    rows.map((r) => r.servers),
+  ]
+  try {
+    await AppDataSource.transaction(async (db) => {
+      await db.query(addPlacesSql('map_hourly', 'map', 'text'), params(placeTotals(points, 'map')))
+      await db.query(addPlacesSql('region_hourly', 'region', 'int'), params(placeTotals(points, 'region')))
+    })
+  } catch (err: unknown) {
+    logger.error(`Storage: adding maps and regions failed: ${errorText(err)}`)
   }
 }
 
@@ -205,6 +241,7 @@ export async function runStorageJob(now: Date = new Date()): Promise<void> {
     const earlier = (a: number, b: Date): Date => new Date(Math.min(a, b.getTime()))
     await dropExpired('online_raw', earlier(now.getTime() - RAW_KEEP_MS, hoursDoneUntil))
     await dropExpired('online_hourly', earlier(now.getTime() - HOURLY_KEEP_MS, daysDoneUntil))
+    await dropExpired('map_hourly', new Date(now.getTime() - HOURLY_KEEP_MS))
 
     logger.info(`--- Storage job completed in ${((Date.now() - startTime) / 1000).toFixed(2)}s ---`)
   } catch (err: unknown) {

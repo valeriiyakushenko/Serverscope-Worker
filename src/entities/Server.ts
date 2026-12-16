@@ -5,6 +5,7 @@ import { OnlineRecord } from './OnlineRecord'
 @Entity('servers')
 @Unique(['ip', 'queryPort'])
 @Index('idx_servers_appid_rank', ['appid', 'rank'])
+@Index('idx_servers_name_trgm', { synchronize: false }) // GIN trigram index, made by a migration
 export class Server {
   @PrimaryGeneratedColumn()
   id!: number
