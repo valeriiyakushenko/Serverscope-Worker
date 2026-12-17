@@ -7,9 +7,9 @@ import { runCollectJob } from './jobs/collectServers'
 import { runRankingJob } from './jobs/calculateRankings'
 import { runForecastJob } from './services/forecastService'
 import { runFlagsJob } from './services/anomalyService'
-import { runUpdateChartsJob } from './jobs/updateGamesStats'
+import { runUpdateChartsJob, updateGameCharts } from './jobs/updateGamesStats'
 import { deleteOldEvents } from './services/eventService'
-import { enableStorage, runStorageJob } from './services/storageService'
+import { enableStorage, runStorageJob, storageReady } from './services/storageService'
 import { logger } from './logger'
 
 const LOCK_COLLECT = 1
@@ -46,7 +46,7 @@ async function bootstrap(): Promise<void> {
   logger.info('Database connection established')
 
   // A failed migration must not stop the collection: missed 15-minute points cannot be collected later.
-  // The old tables keep working; the tiered storage stays off until the next start.
+  // Points keep going to online_records; the tiered storage and what reads it (charts, rankings) wait for the next start.
   try {
     const applied = await AppDataSource.runMigrations()
     if (applied.length > 0) logger.info(`Migrations applied: ${applied.map((m) => m.name).join(', ')}`)
@@ -55,13 +55,13 @@ async function bootstrap(): Promise<void> {
     logger.error(`Migrations failed, tiered storage is off: ${err instanceof Error ? err.message : String(err)}`)
   }
 
-  // charts run at the end of the hourly collection under its lock: on their own schedule a slow collection
+  // server charts run at the end of the hourly collection under its lock: on their own schedule a slow collection
   // overlaps them and both write the same servers rows (deadlocks)
   cron.schedule('*/15 * * * *', () => {
     const hourly = new Date().getUTCMinutes() === 0 // taken at start: a slow collection can cross the minute
     withLock(LOCK_COLLECT, 'collect', async () => {
       await runCollectJob()
-      if (hourly) {
+      if (hourly && storageReady()) {
         await runUpdateChartsJob().catch((err: unknown) => {
           logger.error(`Charts job failed: ${err instanceof Error ? err.message : String(err)}`)
         })
@@ -71,6 +71,10 @@ async function bootstrap(): Promise<void> {
       // a long first run (the whole history) must not make the next collection skip its slot
       .then(() => (hourly ? withLock(LOCK_STORAGE, 'storage', async () => {
         await runStorageJob()
+        // read the hour just rolled up; they write only games, one statement, so the collect lock is not needed
+        await updateGameCharts(new Date()).catch((err: unknown) => {
+          logger.error(`Game charts failed: ${err instanceof Error ? err.message : String(err)}`)
+        })
         await deleteOldEvents()
       }) : undefined))
       .catch((err: unknown) => {
