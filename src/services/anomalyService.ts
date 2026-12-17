@@ -20,12 +20,11 @@ interface FlagRow {
   reason: string
 }
 
-// $1 = day start, $2 = day end. Rules a-c need the limit of the same Steam answer as the players: only online_records
-// has it per point. Grouped by (players, limit) so a day is ≈ 0.4 M rows instead of 2.6 M points.
-// shortcut: reads online_records; when it is dropped after the experiments, count points over the limit at collection
-const POINTS_SQL = `
+// $1 = day start, $2 = day end. Rules a-c need the limit of the same Steam answer as the players, so they read points.
+// Grouped by (players, limit) so a day is ≈ 0.4 M rows instead of 2.6 M points. Exported for the measurement script.
+export const POINTS_SQL = `
   SELECT r.server_id AS id, s.appid, r.players, r.max_players AS "maxPlayers", SUM(r.bots)::int AS bots, COUNT(*)::int AS count
-  FROM online_records r JOIN servers s ON s.id = r.server_id
+  FROM online_raw r JOIN servers s ON s.id = r.server_id
   WHERE r.recorded_at >= $1 AND r.recorded_at < $2
   GROUP BY 1, 2, 3, 4`
 
@@ -146,6 +145,8 @@ async function flagDay(dayStart: Date): Promise<boolean> {
   }
 
   const day = dayStart.toISOString().slice(0, 10) // a Date would be cast to date in the local time zone of Node
+  // points live 48 hours, hours 90 days: a day flagged later than that gets rule d only
+  if (points.size === 0) logger.warn(`Anomaly flags for ${day}: no points left, rules cap, flat and bots are not checked`)
   const rows: FlagRow[] = []
   let failed = false
   for (const { appid } of TRACKED_GAMES) {

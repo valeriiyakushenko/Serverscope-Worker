@@ -214,7 +214,7 @@ export async function runCollectJob(): Promise<void> {
   // recorded_at is written with this process's clock, so the slot start is taken from it too, not from the DB's now()
   const slotStart = new Date(Math.floor(startMs / SLOT_MS) * SLOT_MS)
   const existing = await AppDataSource.query<unknown[]>(
-    'SELECT 1 FROM online_records WHERE recorded_at >= $1 LIMIT 1',
+    'SELECT 1 FROM online_raw WHERE recorded_at >= $1 LIMIT 1',
     [slotStart],
   )
   if (existing.length > 0) {

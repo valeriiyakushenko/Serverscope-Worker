@@ -20,9 +20,18 @@ import {
 const RAW_KEEP_MS = 48 * HOUR_MS
 const HOURLY_KEEP_MS = 90 * DAY_MS
 
+// $1 = recorded_at, $2..$5 = one array per column
+const INSERT_POINTS_SQL = `
+  INSERT INTO online_raw (recorded_at, server_id, players, bots, max_players)
+  SELECT $1, server_id, LEAST(players, 32767), LEAST(bots, 32767), LEAST(max_players, 32767)
+  FROM unnest($2::int[], $3::int[], $4::int[], $5::int[]) AS p (server_id, players, bots, max_players)
+  ON CONFLICT DO NOTHING`
+
+// shortcut: online_records still gets every point, so it repairs a failed write to online_raw;
+// when it goes away, drop this copy and take the first hour in loadState from online_raw
 const COPY_POINTS_SQL = `
-  INSERT INTO online_raw (recorded_at, server_id, players, bots)
-  SELECT recorded_at, server_id, LEAST(players, 32767), LEAST(bots, 32767)
+  INSERT INTO online_raw (recorded_at, server_id, players, bots, max_players)
+  SELECT recorded_at, server_id, LEAST(players, 32767), LEAST(bots, 32767), LEAST(max_players, 32767)
   FROM online_records
   WHERE recorded_at >= $1 AND recorded_at < $2
   ON CONFLICT DO NOTHING`
@@ -121,15 +130,26 @@ export async function ensurePartitions(now: Date): Promise<void> {
   }
 }
 
-// Double write: the points one game has just stored under recordedAt, repeated in online_raw.
-// shortcut: copied from online_records so both tables hold exactly the same points while they are compared;
-// when online_records goes away, insert the parsed points here instead
-export async function mirrorPoints(recordedAt: Date): Promise<void> {
+export interface ServerPoint {
+  serverId: number
+  players: number
+  bots: number
+  maxPlayers: number
+}
+
+// The points of one collection of one game
+export async function writePoints(points: ServerPoint[], recordedAt: Date): Promise<void> {
   if (!ready) return
   try {
-    await AppDataSource.query(COPY_POINTS_SQL, [recordedAt, new Date(recordedAt.getTime() + 1)])
+    await AppDataSource.query(INSERT_POINTS_SQL, [
+      recordedAt,
+      points.map((p) => p.serverId),
+      points.map((p) => p.players),
+      points.map((p) => p.bots),
+      points.map((p) => p.maxPlayers),
+    ])
   } catch (err: unknown) {
-    logger.error(`Storage: copying points to online_raw failed: ${errorText(err)}`)
+    logger.error(`Storage: writing points to online_raw failed: ${errorText(err)}`)
   }
 }
 
@@ -186,7 +206,7 @@ async function rollHours(from: Date, now: Date): Promise<Date> {
     const end = new Date(Math.min(from.getTime() + DAY_MS, to.getTime()))
     await createPartitions('online_raw', dayPartitions('online_raw', from, end))
     await createPartitions('online_hourly', monthPartitions('online_hourly', from, end))
-    // fills what the double write missed (first run: the whole history; later: a collection whose copy failed)
+    // fills what the double write missed (first run: the whole history; later: a collection whose write failed)
     await AppDataSource.query(COPY_POINTS_SQL, [from, end])
     await AppDataSource.transaction(async (db) => {
       await db.query(ROLL_SERVER_HOURS_SQL, [from, end])

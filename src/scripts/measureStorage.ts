@@ -2,6 +2,8 @@ import 'reflect-metadata'
 import 'dotenv/config'
 
 import { AppDataSource } from '../config/database'
+import { GAME_CHARTS_SQL, SERVER_CHARTS_SQL } from '../jobs/updateGamesStats'
+import { POINTS_SQL } from '../services/anomalyService'
 import { COMPUTE_RANKS_SQL } from '../services/rankingService'
 
 // Sizes of the storage tables and timings of the key read queries, as JSON on stdout.
@@ -50,9 +52,12 @@ interface Query {
   storage: 'current' | 'tiered'
   title: string
   sql: string
-  params: 'server' | 'appid' | 'ranks'
-  table?: string // skipped while this table does not exist yet
+  params: 'server' | 'appid' | 'ranks' | 'now' | 'yesterday'
+  table?: string // skipped while this table (or table.column of online_raw) does not exist yet
 }
+
+// These two only changed the table, so the query before the change is the same text
+const onRecords = (sql: string): string => sql.replace(/online_raw/g, 'online_records')
 
 const QUERIES: Query[] = [
   {
@@ -231,11 +236,64 @@ const QUERIES: Query[] = [
           FROM region_hourly WHERE appid = $1 AND hour >= NOW() - INTERVAL '7 days' ORDER BY 1, 2`,
   },
   {
-    id: 'ranking',
-    storage: 'current',
+    id: 'ranking', // its numbers on online_records are in the files measured before 17.12.2026
+    storage: 'tiered',
     title: 'Worker: daily ranking query of one game',
     params: 'ranks',
     sql: COMPUTE_RANKS_SQL,
+  },
+  {
+    id: 'server-charts',
+    storage: 'current',
+    title: 'Worker: hourly sparklines of all servers (without the update)',
+    params: 'now',
+    sql: onRecords(SERVER_CHARTS_SQL),
+  },
+  {
+    id: 'server-charts',
+    storage: 'tiered',
+    title: 'Worker: hourly sparklines of all servers (without the update)',
+    params: 'now',
+    sql: SERVER_CHARTS_SQL,
+  },
+  {
+    id: 'game-charts',
+    storage: 'current',
+    title: 'Worker: hourly sparklines of all games (without the update)',
+    params: 'now',
+    sql: `WITH snapshots AS (
+            SELECT s.appid, date_bin('15 minutes', r.recorded_at, '2000-01-01 00:00+00') AS slot, SUM(r.players) AS total
+            FROM online_records r JOIN servers s ON s.id = r.server_id
+            WHERE r.recorded_at >= date_trunc('hour', $1::timestamptz) - INTERVAL '24 hours' AND r.recorded_at < date_trunc('hour', $1::timestamptz)
+            GROUP BY 1, 2
+          ), hourly AS (SELECT appid, date_trunc('hour', slot) AS hour, AVG(total)::int AS players FROM snapshots GROUP BY 1, 2)
+          SELECT g.appid, jsonb_agg(COALESCE(h.players, 0) ORDER BY hs.slot) AS hourly_online
+          FROM games g
+          CROSS JOIN generate_series(date_trunc('hour', $1::timestamptz) - INTERVAL '24 hours', date_trunc('hour', $1::timestamptz) - INTERVAL '1 hour', INTERVAL '1 hour') AS hs (slot)
+          LEFT JOIN hourly h ON h.appid = g.appid AND h.hour = hs.slot
+          GROUP BY g.appid`,
+  },
+  {
+    id: 'game-charts',
+    storage: 'tiered',
+    title: 'Worker: hourly sparklines of all games (without the update)',
+    params: 'now',
+    sql: GAME_CHARTS_SQL,
+  },
+  {
+    id: 'flag-points',
+    storage: 'current',
+    title: 'Worker: points of yesterday for the anomaly rules',
+    params: 'yesterday',
+    sql: onRecords(POINTS_SQL),
+  },
+  {
+    id: 'flag-points',
+    storage: 'tiered',
+    title: 'Worker: points of yesterday for the anomaly rules',
+    params: 'yesterday',
+    table: 'online_raw.max_players',
+    sql: POINTS_SQL,
   },
 ]
 
@@ -269,7 +327,8 @@ async function main(): Promise<void> {
   await db.query('SET default_transaction_read_only = on')
 
   const existing = new Set(
-    (await db.query(`SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')`)).map(
+    (await db.query(`SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')
+                     UNION ALL SELECT 'online_raw.' || attname FROM pg_attribute WHERE attrelid = to_regclass('online_raw') AND attnum > 0`)).map(
       (r: { relname: string }) => r.relname,
     ),
   )
@@ -312,10 +371,13 @@ async function main(): Promise<void> {
       )
   if (!picked) throw new Error('No server to measure: pass --server=<id>')
   const now = new Date()
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
   const params = {
     server: [picked.server_id],
     appid: [picked.appid],
-    ranks: [now, picked.appid, new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))],
+    ranks: [now, picked.appid, today],
+    now: [now],
+    yesterday: [new Date(today.getTime() - 86_400_000), today],
   }
 
   const queries = []

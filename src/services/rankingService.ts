@@ -25,14 +25,14 @@ export const COMPUTE_RANKS_SQL = `
     stats_bucketed AS (
       SELECT
         st.server_id,
-        date_trunc('hour', st.recorded_at) AS hour_bucket,
+        st.hour              AS hour_bucket,
         -- empty servers are not collected, so a slot without a point counts as 0: divide by the 4 collections per hour, not AVG
-        SUM(st.players) / 4.0              AS avg_players
-      FROM online_records st
-      JOIN period ON st.recorded_at >= period.period_start
-                 AND st.recorded_at <  period.period_end
+        st.players_sum / 4.0 AS avg_players,
+        st.samples
+      FROM online_hourly st
+      JOIN period ON st.hour >= period.period_start
+                 AND st.hour <  period.period_end
       WHERE st.server_id IN (SELECT id FROM servers WHERE appid = $2)
-      GROUP BY st.server_id, date_trunc('hour', st.recorded_at)
     ),
     server_hourly AS (
       SELECT
@@ -58,13 +58,10 @@ export const COMPUTE_RANKS_SQL = `
     ),
     empty_counts AS (
       SELECT
-        st.server_id,
-        (96 - COUNT(*))::int AS empty_count
-      FROM online_records st
-      JOIN period ON st.recorded_at >= period.period_start
-                 AND st.recorded_at <  period.period_end
-      WHERE st.server_id IN (SELECT id FROM servers WHERE appid = $2)
-      GROUP BY st.server_id
+        server_id,
+        (96 - SUM(samples))::int AS empty_count
+      FROM stats_bucketed
+      GROUP BY server_id
     ),
     historical AS (
       SELECT
@@ -83,32 +80,31 @@ export const COMPUTE_RANKS_SQL = `
       WHERE rn <= 3
       GROUP BY server_id
     ),
-    -- an hour with no record from any server is a Worker outage or time before the first collection: "no data", not 0 players
+    -- an hour without a row of any game is a Worker outage or time before the first collection: "no data", not 0 players
     -- shortcut: an hour with only some of its 4 collections still counts as a whole hour, it slightly lowers that hour's value
     collected_hours AS (
       SELECT h >= p.period_end - INTERVAL '7 days' AS recent
       FROM period p,
            generate_series(p.period_end - INTERVAL '14 days', p.period_end - INTERVAL '1 hour', INTERVAL '1 hour') h
-      WHERE EXISTS (SELECT 1 FROM online_records WHERE recorded_at >= h AND recorded_at < h + INTERVAL '1 hour')
+      WHERE EXISTS (SELECT 1 FROM game_hourly WHERE hour = h)
     ),
     weeks AS (
       SELECT
         (SELECT COUNT(*) FROM collected_hours WHERE recent)     AS recent_hours,
         (SELECT COUNT(*) FROM collected_hours WHERE NOT recent) AS prev_hours,
         -- popularity needs the whole previous week after the first full hour of collection
-        (SELECT date_trunc('hour', MIN(recorded_at)) + INTERVAL '1 hour' FROM online_records)
+        (SELECT MIN(hour) + INTERVAL '1 hour' FROM game_hourly)
           <= (SELECT period_end FROM period) - INTERVAL '14 days' AS prev_complete
     ),
     week_hourly AS (
       SELECT
         st.server_id,
-        date_trunc('hour', st.recorded_at) >= p.period_end - INTERVAL '7 days' AS recent,
-        SUM(st.players) / 4.0 AS players
-      FROM online_records st, period p
+        st.hour >= p.period_end - INTERVAL '7 days' AS recent,
+        st.players_sum / 4.0 AS players
+      FROM online_hourly st, period p
       WHERE st.server_id IN (SELECT server_id FROM server_medians)
-        AND st.recorded_at >= p.period_end - INTERVAL '14 days'
-        AND st.recorded_at <  p.period_end
-      GROUP BY st.server_id, date_trunc('hour', st.recorded_at), p.period_end
+        AND st.hour >= p.period_end - INTERVAL '14 days'
+        AND st.hour <  p.period_end
     ),
     -- collected hours without a row are 0 players, so mean and stddev come from sums over all collected hours, not AVG/STDDEV over rows
     week_sums AS (
@@ -255,7 +251,8 @@ export async function calculateDailyRankings(): Promise<void> {
   const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
   const appids = TRACKED_GAMES.map((g) => g.appid)
 
-  // ranks from a window with empty hours (first day, worker outage) are noise and feed three more days via historical_rank_avg
+  // ranks from a window with empty hours (first day, worker outage) are noise and feed three more days via historical_rank_avg.
+  // the last hour is rolled up after the 00:00 collection: if that failed, it is missing here too and the day is skipped
   const [{ hours }] = await AppDataSource.query<Array<{ hours: number }>>(
     `SELECT COUNT(*)::int AS hours
      FROM generate_series(
@@ -263,7 +260,7 @@ export async function calculateDailyRankings(): Promise<void> {
        date_trunc('hour', $1::timestamptz) - INTERVAL '1 hour',
        INTERVAL '1 hour'
      ) AS h
-     WHERE EXISTS (SELECT 1 FROM online_records WHERE recorded_at >= h AND recorded_at < h + INTERVAL '1 hour')`,
+     WHERE EXISTS (SELECT 1 FROM game_hourly WHERE hour = h)`,
     [now],
   )
   if (hours < 24) {

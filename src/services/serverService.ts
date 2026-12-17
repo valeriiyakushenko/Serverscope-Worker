@@ -3,7 +3,7 @@ import { Server } from '../entities/Server'
 import { OnlineRecord } from '../entities/OnlineRecord'
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
 import { logger } from '../logger'
-import { addPlaces, mirrorPoints } from './storageService'
+import { ServerPoint, addPlaces, writePoints } from './storageService'
 import { readTopServers, saveEvents } from './eventService'
 import { isCutShort, statusEvents } from './events'
 
@@ -83,9 +83,9 @@ async function upsertServers(parsed: ParsedServer[]): Promise<void> {
   }
 }
 
-async function insertStats(parsed: ParsedServer[], now: Date): Promise<void> {
+async function insertStats(parsed: ParsedServer[], now: Date): Promise<ServerPoint[]> {
   const statsRepo = AppDataSource.getRepository(OnlineRecord)
-  let totalInserted = 0
+  const points: ServerPoint[] = []
 
   for (let i = 0; i < parsed.length; i += CHUNK_SIZE) {
     const chunk = parsed.slice(i, i + CHUNK_SIZE)
@@ -116,11 +116,12 @@ async function insertStats(parsed: ParsedServer[], now: Date): Promise<void> {
 
     if (statsEntities.length > 0) {
       await statsRepo.insert(statsEntities)
-      totalInserted += statsEntities.length
+      points.push(...statsEntities)
     }
   }
 
-  logger.info(`Inserted ${totalInserted} stats records`)
+  logger.info(`Inserted ${points.length} stats records`)
+  return points
 }
 
 // Online = present in the last successful Steam response for its game; empty and stopped servers are not told apart
@@ -155,8 +156,7 @@ export async function processServers(steamServers: SteamServer[], appid: number,
   const top = await readTopServers(appid)
 
   await upsertServers(parsed)
-  await insertStats(parsed, now)
-  await mirrorPoints(now)
+  await writePoints(await insertStats(parsed, now), now)
   await addPlaces(parsed, now)
 
   if (complete) {
