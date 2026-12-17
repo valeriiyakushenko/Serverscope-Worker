@@ -1,11 +1,17 @@
+import { EntityManager } from 'typeorm'
+
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { findTopEntered, saveEvents } from './eventService'
 import { DayRow, Flag, HardFlag, penalizedServers, rankV2 } from './rankingV2'
 import { DAY_MS } from './storagePartitions'
 
 const CHUNK_SIZE = 500
 const WINDOW_DAYS = 7
+const SAVE_ATTEMPTS = 60
+const RETRY_MS = 5_000
+const LOCK_NOT_AVAILABLE = '55P03'
 // Soft flags (bots, spikes) cost nothing: none of the 50 checked by hand was a fake. So they are not read either
 const FLAG_PENALTY: Record<Flag, number> = { hard: 1, soft: 0 }
 
@@ -44,6 +50,31 @@ const HARD_FLAGS_SQL = `
   FROM anomaly_flags f JOIN servers s ON s.id = f.series_id
   WHERE f.series_type = 'server' AND f.cls = 'hard' AND f.day = ANY($2::date[]) AND s.appid = $1`
 
+// $1 = appid, $2 = day of the calculation. The places the site shows are copied from the rows just saved; a server
+// without a row gets 0. The 00:15 collection writes the same servers rows, so this one must not wait for a row while
+// holding others: NOWAIT fails instead. A deadlock could cancel the collection, and its points are lost for good
+const SAVE_PLACES_SQL = `
+  WITH changed AS (
+    SELECT s.id, COALESCE(r.rank, 0) AS rank
+    FROM servers s
+    LEFT JOIN server_rankings_v2 r ON r.server_id = s.id AND r.appid = s.appid AND r.calculated_at = $2
+    WHERE s.appid = $1 AND s.rank <> COALESCE(r.rank, 0)
+    FOR NO KEY UPDATE OF s NOWAIT
+  )
+  UPDATE servers SET rank = changed.rank FROM changed WHERE servers.id = changed.id`
+
+// Repeats the transaction while the collection holds the rows of the game: it holds them for seconds, chunk by chunk
+async function saveWhenFree(save: (db: EntityManager) => Promise<void>): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await AppDataSource.transaction(save)
+    } catch (err: unknown) {
+      if ((err as { code?: string }).code !== LOCK_NOT_AVAILABLE || attempt === SAVE_ATTEMPTS) throw err
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS))
+    }
+  }
+}
+
 async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void> {
   const windowStart = new Date(dayStart.getTime() - WINDOW_DAYS * DAY_MS)
 
@@ -64,8 +95,10 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
     return
   }
 
-  // one transaction per game; a second run the same day replaces the rows
-  await AppDataSource.transaction(async (db) => {
+  const entered = await findTopEntered(appid, ranked.map((r) => r.serverId))
+
+  // one transaction per game, so the site never shows a mix of two ratings; a second run the same day replaces the rows
+  await saveWhenFree(async (db) => {
     await db.query('DELETE FROM server_rankings_v2 WHERE appid = $1 AND calculated_at = $2', [appid, dayStart])
     for (let i = 0; i < ranked.length; i += CHUNK_SIZE) {
       const chunk = ranked.slice(i, i + CHUNK_SIZE)
@@ -83,8 +116,10 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
         flat,
       )
     }
+    await db.query(SAVE_PLACES_SQL, [appid, dayStart]) // last: the collection waits for these rows until the commit
   })
   logger.info(`[appid:${appid}] Rating v2 saved for ${ranked.length} server(s), ${ranked.filter((r) => r.penalty > 0).length} penalised, collections per day ${days}`)
+  await saveEvents(entered)
 }
 
 export async function calculateRankingsV2(): Promise<void> {
