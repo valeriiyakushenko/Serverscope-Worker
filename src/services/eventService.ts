@@ -39,12 +39,20 @@ export async function readTopServers(appid: number): Promise<TopServer[]> {
   ))
 }
 
-// Call before the new ranks are saved, and save the result after
+// The new top against the last saved rating v2 of the game: call before the new one is saved, and save the result after.
+// Not against servers.rank: on the first day it still holds the places of rating v1
 export async function findTopEntered(appid: number, rankedIds: number[]): Promise<ServerEvent[]> {
   return guarded('comparing the top', [], async () => {
     const top = rankedIds.slice(0, RANKING_TOP)
     const before = await AppDataSource.query<Array<{ id: number; name: string; rank: number }>>(
-      `SELECT id, name, rank FROM servers WHERE appid = $1 AND (rank BETWEEN 1 AND $2 OR id = ANY($3::int[]))`,
+      `WITH last AS (
+         SELECT server_id, rank FROM server_rankings_v2
+         WHERE appid = $1 AND (rank <= $2 OR server_id = ANY($3::int[]))
+           AND calculated_at = (SELECT MAX(calculated_at) FROM server_rankings_v2 WHERE appid = $1)
+       )
+       SELECT s.id, s.name, COALESCE(last.rank, 0) AS rank
+       FROM servers s LEFT JOIN last ON last.server_id = s.id
+       WHERE s.id = ANY($3::int[] || ARRAY(SELECT server_id FROM last))`,
       [appid, RANKING_TOP, top],
     )
     return topEnteredEvents(appid, before, top)
