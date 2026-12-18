@@ -13,6 +13,11 @@ export const RULES = {
   capPoints: 4, flatRange: 1, flatShare: 0.95, botShare: 0.8, botMin: 1,
 }
 
+// Servers checked by hand: the rules fire on them, but the online is honest, so they never get a flag.
+export const VERIFIED_SERVERS: readonly number[] = [
+  12256, // Civil Networks, Garry's Mod: really goes over its limit of 128 at peak hours
+]
+
 export const SPIKE = {
   days: 7, madHours: 168, z: 6, minAbs: 10, minRel: 1, sigmaFloor: 1, gameZ: 3, gameEventHours: 24, highHours: 168, gameAnomalyZ: 4,
 }

@@ -6,6 +6,7 @@ import { runCollectJob } from './jobs/collectServers'
 import { runRankingJob } from './jobs/calculateRankings'
 import { runForecastJob } from './services/forecastService'
 import { runFlagsJob } from './services/anomalyService'
+import { calculateRankingsV2 } from './services/rankingV2Service'
 import { runUpdateChartsJob, updateGameCharts } from './jobs/updateGamesStats'
 import { deleteOldEvents } from './services/eventService'
 import { enableStorage, runStorageJob, storageReady } from './services/storageService'
@@ -82,26 +83,32 @@ async function bootstrap(): Promise<void> {
       })
   })
 
+  // Every step runs also when the one before it failed.
   schedule('10 0 * * *', () => {
+    // v1 first: it writes servers rows, so it has to end before the 00:15 collection. The flags can take minutes
     withLock(LOCK_RANKING, 'ranking', runRankingJob)
       .catch((err: unknown) => {
         logger.error(`Scheduled ranking job failed: ${err instanceof Error ? err.message : String(err)}`)
       })
-      // forecasts take the top-100 of today's rating v2, so they start after it, also when the ranking failed
-      .then(() => withLock(LOCK_FORECAST, 'forecast', runForecastJob))
-      .catch((err: unknown) => {
-        logger.error(`Scheduled forecast job failed: ${err instanceof Error ? err.message : String(err)}`)
-      })
-      // last until rating v2 takes the flags (after the live v1/v2 comparison): then it moves before the ranking
       .then(() => withLock(LOCK_FLAGS, 'anomaly flags', runFlagsJob))
       .catch((err: unknown) => {
         logger.error(`Scheduled anomaly flags job failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      // rating v2 takes yesterday's flags; without them it uses the flags of the days before
+      .then(() => withLock(LOCK_RANKING, 'rating v2', calculateRankingsV2))
+      .catch((err: unknown) => {
+        logger.error(`Scheduled rating v2 job failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      // forecasts take the top-100 of today's rating v2
+      .then(() => withLock(LOCK_FORECAST, 'forecast', runForecastJob))
+      .catch((err: unknown) => {
+        logger.error(`Scheduled forecast job failed: ${err instanceof Error ? err.message : String(err)}`)
       })
   }, { timezone: 'UTC' })
 
   // cleanup (runCleanupJob) is not scheduled: raw 15-minute points are kept until the storage schema is reworked
 
-  logger.info('Cron jobs scheduled: collect */15 * * * * (charts and storage rollups after the :00 run), rankings, forecasts and anomaly flags 10 0 * * * (UTC). Worker is running...')
+  logger.info('Cron jobs scheduled: collect */15 * * * * (charts and storage rollups after the :00 run), ranking, anomaly flags, rating v2 and forecasts 10 0 * * * (UTC). Worker is running...')
 }
 
 bootstrap().catch((err: unknown) => {

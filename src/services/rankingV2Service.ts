@@ -1,14 +1,13 @@
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
-import { DayRow, Flag, rankV2 } from './rankingV2'
+import { DayRow, Flag, HardFlag, penalizedServers, rankV2 } from './rankingV2'
 import { DAY_MS } from './storagePartitions'
 
 const CHUNK_SIZE = 500
 const WINDOW_DAYS = 7
-// Anomaly flags are not collected yet, so no server is penalised. Once they are, read them per game
-// and set the penalties to { hard: 1, soft: 0.2 }.
-const FLAG_PENALTY: Record<Flag, number> = { hard: 0, soft: 0 }
+// Soft flags (bots, spikes) cost nothing: none of the 50 checked by hand was a fake. So they are not read either
+const FLAG_PENALTY: Record<Flag, number> = { hard: 1, soft: 0 }
 
 // same rule as v1: only servers seen within 48 hours are ranked. $1 = appid, $2 = time of the run
 const RANKED_SERVERS_SQL = `
@@ -39,6 +38,12 @@ const COLLECTED_SQL = `
   ) hours
   GROUP BY 1`
 
+// $1 = appid, $2 = days of the window as YYYY-MM-DD: a Date would be cast to date in the local time zone of Node
+const HARD_FLAGS_SQL = `
+  SELECT f.series_id AS "serverId", f.rule, (f.value->>'p_max')::int AS "pMax"
+  FROM anomaly_flags f JOIN servers s ON s.id = f.series_id
+  WHERE f.series_type = 'server' AND f.cls = 'hard' AND f.day = ANY($2::date[]) AND s.appid = $1`
+
 async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void> {
   const windowStart = new Date(dayStart.getTime() - WINDOW_DAYS * DAY_MS)
 
@@ -48,7 +53,9 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
   const counts = await AppDataSource.query<Array<{ day: string; collected: number }>>(COLLECTED_SQL, [appid, windowStart, dayStart])
   for (const r of counts) collected.set(r.day, r.collected)
 
-  const servers = await AppDataSource.query<Array<{ serverId: number }>>(RANKED_SERVERS_SQL, [appid, now])
+  const penalized = penalizedServers(await AppDataSource.query<HardFlag[]>(HARD_FLAGS_SQL, [appid, [...collected.keys()]]))
+  const servers = (await AppDataSource.query<Array<{ serverId: number }>>(RANKED_SERVERS_SQL, [appid, now]))
+    .map(({ serverId }) => ({ serverId, flag: penalized.has(serverId) ? 'hard' as const : undefined }))
   const rows = await AppDataSource.query<DayRow[]>(DAILY_SQL, [appid, windowStart, dayStart, now])
   const ranked = rankV2(collected, servers, rows, FLAG_PENALTY)
   const days = [...collected.values()].join('/')
@@ -77,7 +84,7 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
       )
     }
   })
-  logger.info(`[appid:${appid}] Rating v2 saved for ${ranked.length} server(s), collections per day ${days}`)
+  logger.info(`[appid:${appid}] Rating v2 saved for ${ranked.length} server(s), ${ranked.filter((r) => r.penalty > 0).length} penalised, collections per day ${days}`)
 }
 
 export async function calculateRankingsV2(): Promise<void> {

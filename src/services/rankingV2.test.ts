@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { Flag, rankV2 } from './rankingV2'
+import { Flag, penalizedServers, rankV2 } from './rankingV2'
 
 // Reference calculation of the rating author: one game, one day, 150 servers.
 const REF = join(__dirname, '../../test-reference')
@@ -34,4 +34,18 @@ test('matches the reference calculation', () => {
 test('fewer than 5 usable days: no ranking', () => {
   const collected = new Map([['2026-12-01', 96], ['2026-12-02', 96], ['2026-12-03', 96], ['2026-12-04', 87], ['2026-12-05', 96]])
   assert.equal(rankV2(collected, [{ serverId: 1 }], [], { hard: 1, soft: 0.2 }), null)
+})
+
+test('penalty: a hard rule on 2 days, flat days with 1-3 players do not count', () => {
+  const flat = (serverId: number, ...days: number[]) => days.map((pMax) => ({ serverId, rule: 'flat' as const, pMax }))
+  const cap = (serverId: number, days: number) => Array.from({ length: days }, () => ({ serverId, rule: 'cap' as const, pMax: null }))
+  const penalized = penalizedServers([
+    ...flat(1, 3, 3, 3, 3, 3, 3, 3), // small all week
+    ...flat(2, 4, 4),
+    ...flat(3, 3, 3, 4), // only one day counts
+    ...cap(4, 2),
+    ...cap(5, 1),
+    ...cap(6, 1), ...flat(6, 60), // two rules, one day each
+  ])
+  assert.deepEqual([...penalized], [2, 4])
 })

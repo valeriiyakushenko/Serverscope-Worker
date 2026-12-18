@@ -24,6 +24,28 @@ export interface RankedV2 {
 
 export const V2 = { minDaySlots: 88, minUsableDays: 5, refQuantile: 0.99, wLevel: 0.75, wUptime: 0.25 }
 
+// One hard flag of a server on one day; pMax = the most players in a point of that day, only `flat` has it
+export interface HardFlag {
+  serverId: number
+  rule: 'cap' | 'flat'
+  pMax: number | null
+}
+
+const PENALTY_DAYS = 2
+const FLAT_MIN_PLAYERS = 4
+
+// Servers whose hard flag counts for the rating: one rule on ≥ 2 days of the window.
+// A `flat` day with 1-3 players does not count: a small server can honestly stand still. The flag itself stays.
+export function penalizedServers(flags: HardFlag[]): Set<number> {
+  const days = new Map<string, number>() // `${serverId} ${rule}` → days; the table has one row per server, day and rule
+  for (const f of flags) {
+    if (f.rule === 'flat' && (f.pMax ?? 0) < FLAT_MIN_PLAYERS) continue
+    const key = `${f.serverId} ${f.rule}`
+    days.set(key, (days.get(key) ?? 0) + 1)
+  }
+  return new Set([...days].filter(([, n]) => n >= PENALTY_DAYS).map(([key]) => parseInt(key, 10)))
+}
+
 function median(values: number[]): number {
   const v = [...values].sort((a, b) => a - b)
   const mid = v.length >> 1

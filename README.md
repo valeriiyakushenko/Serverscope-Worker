@@ -59,13 +59,24 @@ Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup lea
 \text{score}_{v1} = 0.5\cdot\frac{M}{M_{\max}} + 0.25\cdot\Bigl(1-\frac{E}{96}\Bigr) + 0.25\cdot P
 ```
 
-- **v2** runs next to v1 since 10 Dec 2026 and is built to resist boosted online. $L$ is the median of daily average players over 7 days, $U$ the share of collections with players, $L_{\text{ref}}$ the 99th percentile of $L$ in the game, and $\pi$ a penalty for anomaly flags:
+- **v2** runs next to v1 since 10 Dec 2026 and is built to resist boosted online. $L$ is the median of daily average players over 7 days, $U$ the share of collections with players, $L_{\text{ref}}$ the 99th percentile of $L$ in the game, and $\pi$ the penalty for anomaly flags, 1 or 0 (see below):
 
 ```math
 z = \frac{\ln(1+L)}{\ln(1+L_{\text{ref}})}, \qquad \text{score}_{v2} = (0.75\,z + 0.25\,U)\,(1-\pi)
 ```
 
 We tested both on Rust data from 4 Dec 2026 by inserting a fake server. A server that reports 5,000 players for one day takes 1st place in v1 and moves the rest of the top 100 by 34 places on average. In v2 it does not move at all, because boosting the median needs at least 4 days out of 7. Day to day, v2 is also steadier: recomputed on real data from 26 Nov to 4 Dec, 93% of the top 100 stayed in the top 100 the next day, against 75% in v1.
+
+**Flags suspicious online.** Every night the Worker checks the day that has just ended and stores every hit with its numbers and a reason:
+
+| Rule | Class | Fires when |
+|---|---|---|
+| `cap` | hard | at least 4 collections show clearly more players than the server's own limit allows |
+| `flat` | hard | online stays within one player all day, and the server is not simply full |
+| `bots` | soft | bots make up at least 80% of online |
+| `spike_up` | soft | online jumps far above the same hour of the previous 7 days, and the whole game did not jump with it |
+
+A hard rule that fires on at least 2 of the last 7 days sets $\pi = 1$: the v2 score becomes 0 and the server goes to the end of the list. `flat` days with 1–3 players do not count, because a small server can honestly stand still. Soft flags only explain what happened and do not change the rating.
 
 **Forecasts online for 168 hours.** Right after the rating, the Worker forecasts each of the 15 games and the top 100 servers of each game by rating v2. It uses four models: seasonal naive with a daily and a weekly season (SN24, SN168), and additive Holt–Winters with the same seasons (HW24, HW168):
 
@@ -81,7 +92,6 @@ The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204
 
 ### In progress
 
-- Anomaly flags. The rules are designed, but the Worker does not compute them yet, so the v2 penalty $\pi$ is still 0.
 - Hourly forecast updates and the forecast in the API and on the website.
 - Moving the BackEnd's charts from the old flat table to the new tiers.
 
@@ -91,8 +101,7 @@ The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204
 |---|---|
 | every 15 min | collect all 15 games |
 | after the `:00` collection | 24-hour chart caches, then rollups and partition drops |
-| 00:10 daily | rating v1, then rating v2 |
-| right after the rating | forecasts for games and top-100 servers |
+| 00:10 daily | rating v1, anomaly flags, rating v2, then forecasts for games and top-100 servers |
 
 ## Quick start
 
@@ -162,6 +171,7 @@ The Worker owns the schema of the collected data. It changes only through migrat
 | `storage_state` | how far each tier is rolled up |
 | `server_rankings` | rating v1, one row per server per day |
 | `server_rankings_v2` | rating v2, one row per ranked server per day |
+| `anomaly_flags` | one row per server (or game), day and rule that fired, with a reason |
 | `forecasts` | one row per series, model and forecast time, with 168 hourly values in an array |
 | `events` | what the API sends to webhooks: top-100 servers going offline or back online, top-10 entries, new anomalies; 7 days |
 

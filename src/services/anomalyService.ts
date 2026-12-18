@@ -2,7 +2,7 @@ import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
 import { recordAnomalies } from './eventService'
-import { PointGroup, Rule, RULE_CLASS, SPIKE, SpikeHour, dayRules, gameEvents, robustZ, spikeFlags } from './anomaly'
+import { PointGroup, Rule, RULE_CLASS, SPIKE, SpikeHour, VERIFIED_SERVERS, dayRules, gameEvents, robustZ, spikeFlags } from './anomaly'
 import { SERIES_START } from './forecastService'
 import { DAY_MS, HOUR_MS, startOfDay } from './storagePartitions'
 
@@ -133,9 +133,10 @@ async function flagGame(appid: number, dayStart: Date, points: Map<number, { app
 
 async function flagDay(dayStart: Date): Promise<boolean> {
   const dayEnd = new Date(dayStart.getTime() + DAY_MS)
-  const skip = new Set((await AppDataSource.query<Array<{ id: number }>>(
+  const twoGames = await AppDataSource.query<Array<{ id: number }>>(
     TWO_GAMES_SQL, [new Date(dayStart.getTime() - 2 * BACKFILL_DAYS * DAY_MS), dayEnd],
-  )).map((r) => r.id))
+  )
+  const skip = new Set([...VERIFIED_SERVERS, ...twoGames.map((r) => r.id)])
 
   const points = new Map<number, { appid: number; groups: PointGroup[] }>()
   for (const r of await AppDataSource.query<Array<PointGroup & { id: number; appid: number }>>(POINTS_SQL, [dayStart, dayEnd])) {
