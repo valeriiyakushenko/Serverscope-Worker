@@ -1,6 +1,5 @@
 import 'reflect-metadata'
 import 'dotenv/config'
-import cron from 'node-cron'
 
 import { AppDataSource } from './config/database'
 import { runCollectJob } from './jobs/collectServers'
@@ -11,6 +10,7 @@ import { runUpdateChartsJob, updateGameCharts } from './jobs/updateGamesStats'
 import { deleteOldEvents } from './services/eventService'
 import { enableStorage, runStorageJob, storageReady } from './services/storageService'
 import { logger } from './logger'
+import { schedule } from './schedule'
 
 const LOCK_COLLECT = 1
 const LOCK_STORAGE = 2
@@ -57,7 +57,7 @@ async function bootstrap(): Promise<void> {
 
   // server charts run at the end of the hourly collection under its lock: on their own schedule a slow collection
   // overlaps them and both write the same servers rows (deadlocks)
-  cron.schedule('*/15 * * * *', () => {
+  schedule('*/15 * * * *', () => {
     const hourly = new Date().getUTCMinutes() === 0 // taken at start: a slow collection can cross the minute
     withLock(LOCK_COLLECT, 'collect', async () => {
       await runCollectJob()
@@ -82,7 +82,7 @@ async function bootstrap(): Promise<void> {
       })
   })
 
-  cron.schedule('10 0 * * *', () => {
+  schedule('10 0 * * *', () => {
     withLock(LOCK_RANKING, 'ranking', runRankingJob)
       .catch((err: unknown) => {
         logger.error(`Scheduled ranking job failed: ${err instanceof Error ? err.message : String(err)}`)
