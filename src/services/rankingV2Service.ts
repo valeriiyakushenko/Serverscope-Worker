@@ -4,7 +4,7 @@ import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
 import { findTopEntered, saveEvents } from './eventService'
-import { DayRow, Flag, HardFlag, penalizedServers, rankV2 } from './rankingV2'
+import { DayRow, Flag, HardFlag, penalizedServers, RankedV2, rankV2 } from './rankingV2'
 import { DAY_MS } from './storagePartitions'
 
 const CHUNK_SIZE = 500
@@ -75,19 +75,47 @@ async function saveWhenFree(save: (db: EntityManager) => Promise<void>): Promise
   }
 }
 
-async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void> {
-  const windowStart = new Date(dayStart.getTime() - WINDOW_DAYS * DAY_MS)
+export function windowStartOf(dayStart: Date): Date {
+  return new Date(dayStart.getTime() - WINDOW_DAYS * DAY_MS)
+}
 
+export async function loadCollected(appid: number, dayStart: Date): Promise<Map<string, number>> {
+  const windowStart = windowStartOf(dayStart)
   // every day of the window, so a day without any collection counts as 0 instead of being left out
   const collected = new Map<string, number>()
   for (let t = windowStart.getTime(); t < dayStart.getTime(); t += DAY_MS) collected.set(new Date(t).toISOString().slice(0, 10), 0)
   const counts = await AppDataSource.query<Array<{ day: string; collected: number }>>(COLLECTED_SQL, [appid, windowStart, dayStart])
   for (const r of counts) collected.set(r.day, r.collected)
+  return collected
+}
 
+// Replaces the rows of one game and day; call it inside a transaction
+export async function replaceRows(db: EntityManager, appid: number, dayStart: Date, ranked: RankedV2[]): Promise<void> {
+  await db.query('DELETE FROM server_rankings_v2 WHERE appid = $1 AND calculated_at = $2', [appid, dayStart])
+  for (let i = 0; i < ranked.length; i += CHUNK_SIZE) {
+    const chunk = ranked.slice(i, i + CHUNK_SIZE)
+    const values = chunk.map((_, j) => `(${Array.from({ length: 9 }, (_, k) => `$${j * 9 + k + 1}`).join(', ')})`).join(', ')
+    const flat = chunk.flatMap((r, j) => [
+      r.serverId, dayStart, appid, r.level, r.uptime, r.levelNorm, r.penalty, r.score, i + j + 1,
+    ])
+    // a server listed by two games may already be in the table under the other game: the last one wins
+    await db.query(
+      `INSERT INTO server_rankings_v2 (server_id, calculated_at, appid, level, uptime, level_norm, penalty, score, rank)
+       VALUES ${values}
+       ON CONFLICT (server_id, calculated_at) DO UPDATE SET
+         appid = EXCLUDED.appid, level = EXCLUDED.level, uptime = EXCLUDED.uptime, level_norm = EXCLUDED.level_norm,
+         penalty = EXCLUDED.penalty, score = EXCLUDED.score, rank = EXCLUDED.rank`,
+      flat,
+    )
+  }
+}
+
+async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void> {
+  const collected = await loadCollected(appid, dayStart)
   const penalized = penalizedServers(await AppDataSource.query<HardFlag[]>(HARD_FLAGS_SQL, [appid, [...collected.keys()]]))
   const servers = (await AppDataSource.query<Array<{ serverId: number }>>(RANKED_SERVERS_SQL, [appid, now]))
     .map(({ serverId }) => ({ serverId, flag: penalized.has(serverId) ? 'hard' as const : undefined }))
-  const rows = await AppDataSource.query<DayRow[]>(DAILY_SQL, [appid, windowStart, dayStart, now])
+  const rows = await AppDataSource.query<DayRow[]>(DAILY_SQL, [appid, windowStartOf(dayStart), dayStart, now])
   const ranked = rankV2(collected, servers, rows, FLAG_PENALTY)
   const days = [...collected.values()].join('/')
   if (!ranked) {
@@ -99,23 +127,7 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
 
   // one transaction per game, so the site never shows a mix of two ratings; a second run the same day replaces the rows
   await saveWhenFree(async (db) => {
-    await db.query('DELETE FROM server_rankings_v2 WHERE appid = $1 AND calculated_at = $2', [appid, dayStart])
-    for (let i = 0; i < ranked.length; i += CHUNK_SIZE) {
-      const chunk = ranked.slice(i, i + CHUNK_SIZE)
-      const values = chunk.map((_, j) => `(${Array.from({ length: 9 }, (_, k) => `$${j * 9 + k + 1}`).join(', ')})`).join(', ')
-      const flat = chunk.flatMap((r, j) => [
-        r.serverId, dayStart, appid, r.level, r.uptime, r.levelNorm, r.penalty, r.score, i + j + 1,
-      ])
-      // a server listed by two games may already be in the table under the other game: the last one wins
-      await db.query(
-        `INSERT INTO server_rankings_v2 (server_id, calculated_at, appid, level, uptime, level_norm, penalty, score, rank)
-         VALUES ${values}
-         ON CONFLICT (server_id, calculated_at) DO UPDATE SET
-           appid = EXCLUDED.appid, level = EXCLUDED.level, uptime = EXCLUDED.uptime, level_norm = EXCLUDED.level_norm,
-           penalty = EXCLUDED.penalty, score = EXCLUDED.score, rank = EXCLUDED.rank`,
-        flat,
-      )
-    }
+    await replaceRows(db, appid, dayStart, ranked)
     await db.query(SAVE_PLACES_SQL, [appid, dayStart]) // last: the collection waits for these rows until the commit
   })
   logger.info(`[appid:${appid}] Rating v2 saved for ${ranked.length} server(s), ${ranked.filter((r) => r.penalty > 0).length} penalised, collections per day ${days}`)
