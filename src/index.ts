@@ -85,7 +85,7 @@ async function bootstrap(): Promise<void> {
 
   // Every step runs also when the one before it failed.
   schedule('10 0 * * *', () => {
-    // v1 first: it writes servers rows, so it has to end before the 00:15 collection. The flags can take minutes
+    // v1 first: its window ends at the hour it starts in, and the flags can take minutes
     withLock(LOCK_RANKING, 'ranking', runRankingJob)
       .catch((err: unknown) => {
         logger.error(`Scheduled ranking job failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -94,7 +94,7 @@ async function bootstrap(): Promise<void> {
       .catch((err: unknown) => {
         logger.error(`Scheduled anomaly flags job failed: ${err instanceof Error ? err.message : String(err)}`)
       })
-      // rating v2 takes yesterday's flags; without them it uses the flags of the days before
+      // rating v2 gives the places on the site. It takes yesterday's flags; without them, the flags of the days before
       .then(() => withLock(LOCK_RANKING, 'rating v2', calculateRankingsV2))
       .catch((err: unknown) => {
         logger.error(`Scheduled rating v2 job failed: ${err instanceof Error ? err.message : String(err)}`)
