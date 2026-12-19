@@ -1,13 +1,10 @@
-import { EntityManager } from 'typeorm'
-
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
-import { findTopEntered, saveEvents } from './eventService'
 import { RankRow, scoreServers } from './rankingScore'
 
 const CHUNK_SIZE = 500
-// a server with no players for this long drops out of the ranking (rank = 0); it comes back once it is seen again
+// a server with no players for this long drops out of the ranking; it comes back once it is seen again
 const RANKED_WITHIN = '48 hours'
 
 // $1 = time of the run, $2 = appid, $3 = start of the UTC day. Exported so the measurement script can time it.
@@ -160,15 +157,6 @@ async function computeRanks(appid: number, now: Date, dayStart: Date): Promise<R
   return AppDataSource.query<RankRow[]>(COMPUTE_RANKS_SQL, [now, appid, dayStart])
 }
 
-// servers left out of this calculation must not keep the rank of an earlier one
-async function clearDroppedRanks(db: EntityManager, appid: number, rankedIds: number[]): Promise<void> {
-  const [, cleared]: [unknown, number] = await db.query(
-    `UPDATE servers SET rank = 0 WHERE appid = $1 AND rank <> 0 AND id <> ALL($2::int[])`,
-    [appid, rankedIds],
-  )
-  logger.info(`[appid:${appid}] Cleared rank of ${cleared} server(s) not seen within ${RANKED_WITHIN}`)
-}
-
 async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void> {
   logger.info(`[appid:${appid}] Computing ranks...`)
 
@@ -176,16 +164,14 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
 
   if (rows.length === 0) {
     logger.warn(`[appid:${appid}] No servers seen within ${RANKED_WITHIN}, skipping`)
-    await clearDroppedRanks(AppDataSource.manager, appid, [])
     return
   }
 
   logger.info(`[appid:${appid}] Inserting ${rows.length} ranking records`)
 
   const scored = scoreServers(rows)
-  const entered = await findTopEntered(appid, scored.map((r) => r.serverId))
 
-  // all-or-nothing per game: the API never sees a mix of old and new ranks, and a failure keeps the previous ones
+  // all-or-nothing per game. The places on the site (servers.rank) come from rating v2, not from here
   await AppDataSource.transaction(async (manager) => {
     for (let i = 0; i < scored.length; i += CHUNK_SIZE) {
       const chunk = scored.slice(i, i + CHUNK_SIZE)
@@ -227,22 +213,9 @@ async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void>
         params,
       )
     }
-
-    for (let i = 0; i < scored.length; i += CHUNK_SIZE) {
-      const chunk = scored.slice(i, i + CHUNK_SIZE)
-      const valuePlaceholders = chunk.map((_, j) => `($${j * 2 + 1}::int, $${j * 2 + 2}::int)`).join(', ')
-      const params = chunk.flatMap((r, j) => [r.serverId, i + j + 1])
-      await manager.query(
-        `UPDATE servers SET rank = v.rank FROM (VALUES ${valuePlaceholders}) AS v(id, rank) WHERE servers.id = v.id`,
-        params,
-      )
-    }
-
-    await clearDroppedRanks(manager, appid, scored.map((r) => r.serverId))
   })
 
   logger.info(`[appid:${appid}] Rankings saved`)
-  await saveEvents(entered)
 }
 
 export async function calculateDailyRankings(): Promise<void> {
