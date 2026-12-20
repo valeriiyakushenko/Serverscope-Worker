@@ -41,11 +41,13 @@ export interface GameConfig {
   splitOnLimit?: boolean
   // drop fake-server farms (one IP with many copies of a few names) before saving
   dropFarms?: boolean
+  // false switches off the list of fast growing servers of this game
+  fastGrowing?: boolean
 }
 
 export const TRACKED_GAMES: GameConfig[] = [
   { appid: 221100, name: 'DayZ' },
-  { appid: 252490, name: 'Rust' },
+  { appid: 252490, name: 'Rust', fastGrowing: true },
   { appid: 107410, name: 'Arma 3' },
   { appid: 304930, name: 'Unturned' },
   { appid: 892970, name: 'Valheim' },

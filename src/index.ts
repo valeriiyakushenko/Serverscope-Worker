@@ -6,6 +6,7 @@ import { runCollectJob } from './jobs/collectServers'
 import { runRankingJob } from './jobs/calculateRankings'
 import { runForecastJob } from './services/forecastService'
 import { runFlagsJob } from './services/anomalyService'
+import { runFastGrowingJob } from './services/fastGrowingService'
 import { calculateRankingsV2 } from './services/rankingV2Service'
 import { runUpdateChartsJob, updateGameCharts } from './jobs/updateGamesStats'
 import { deleteOldEvents } from './services/eventService'
@@ -18,6 +19,7 @@ const LOCK_STORAGE = 2
 const LOCK_RANKING = 3
 const LOCK_FORECAST = 4
 const LOCK_FLAGS = 5
+const LOCK_FAST_GROWING = 6
 
 // Session-level advisory lock: skips the run if another process (or a still-running previous run) holds it.
 // Lock and unlock must go through the same connection; PostgreSQL drops the lock itself if the connection dies.
@@ -104,11 +106,16 @@ async function bootstrap(): Promise<void> {
       .catch((err: unknown) => {
         logger.error(`Scheduled forecast job failed: ${err instanceof Error ? err.message : String(err)}`)
       })
+      // needs the flags only, but goes last: nothing else waits for it
+      .then(() => withLock(LOCK_FAST_GROWING, 'fast growing', runFastGrowingJob))
+      .catch((err: unknown) => {
+        logger.error(`Scheduled fast growing job failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
   }, { timezone: 'UTC' })
 
   // cleanup (runCleanupJob) is not scheduled: raw 15-minute points are kept until the storage schema is reworked
 
-  logger.info('Cron jobs scheduled: collect */15 * * * * (charts and storage rollups after the :00 run), ranking, anomaly flags, rating v2 and forecasts 10 0 * * * (UTC). Worker is running...')
+  logger.info('Cron jobs scheduled: collect */15 * * * * (charts and storage rollups after the :00 run), ranking, anomaly flags, rating v2, forecasts and fast growing servers 10 0 * * * (UTC). Worker is running...')
 }
 
 bootstrap().catch((err: unknown) => {
