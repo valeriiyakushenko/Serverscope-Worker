@@ -97,7 +97,7 @@ function usedValues(conditions: string[], key: string): Set<string> {
 }
 
 // Splits a node that hit the limit into disjoint children that together cover it; null when nothing is left to split by
-function splitNode(node: SplitNode, servers: SteamServer[]): SplitNode[] | null {
+export function splitNode(node: SplitNode, servers: SteamServer[]): SplitNode[] | null {
   if (!node.byRegion) {
     const regions = REGIONS.map((r) => `\\region\\${r}`)
     return [
@@ -165,7 +165,7 @@ async function fetchBySplitting(game: GameConfig): Promise<{ servers: SteamServe
   return { servers: [...found.values()], complete }
 }
 
-function dropFarms(servers: SteamServer[], label: string): SteamServer[] {
+export function dropFarms(servers: SteamServer[], label: string): SteamServer[] {
   const byIp = new Map<string, { count: number; names: Set<string> }>()
   for (const s of servers) {
     const ip = s.addr.split(':')[0]
