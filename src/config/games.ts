@@ -1,42 +1,8 @@
-// Full config structure example:
-//
-// {
-//   appid: 107410,
-//   name: 'Arma 3',
-//   baseFilter: '\\dedicated\\1',        // mandatory filter, always appended for this game
-//   fallbackFilters: [                    // used when response hits the 10k API limit
-//     {
-//       label: 'Region EU',
-//       extraFilter: '\\region\\3',
-//       children: [
-//         {
-//           label: 'Region EU — with players',
-//           extraFilter: '\\hasplayers\\1',
-//         },
-//         {
-//           label: 'Region EU — empty',
-//           extraFilter: '\\noplayers\\1',
-//         },
-//       ],
-//     },
-//     {
-//       label: 'Region US',
-//       extraFilter: '\\region\\1',
-//     },
-//   ],
-// }
-
-export interface FilterNode {
-  label: string
-  extraFilter: string
-  children?: FilterNode[]
-}
-
 export interface GameConfig {
   appid: number
   name: string
+  // Steam filter appended to every request of this game, e.g. '\\dedicated\\1'
   baseFilter?: string
-  fallbackFilters?: FilterNode[]
   // split any request that hits the 10k limit by region, then map, then gametype tag, until the list is complete
   splitOnLimit?: boolean
   // drop fake-server farms (one IP with many copies of a few names) before saving

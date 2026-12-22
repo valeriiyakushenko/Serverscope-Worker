@@ -1,7 +1,7 @@
 import { fetchSteamServers, STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
 import { processServers } from '../services/serverService'
 import { ensurePartitions } from '../services/storageService'
-import { TRACKED_GAMES, GameConfig, FilterNode } from '../config/games'
+import { TRACKED_GAMES, GameConfig } from '../config/games'
 import { AppDataSource } from '../config/database'
 import { logger } from '../logger'
 
@@ -21,56 +21,11 @@ async function delay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function fetchWithFallback(
-  appid: number,
-  label: string,
-  extraFilter: string,
-  children: FilterNode[] | undefined,
-  depth: number,
-): Promise<SteamServer[]> {
-  const prefix = '  '.repeat(depth) + `[${label}]`
-  const servers = await fetchSteamServers(appid, extraFilter)
-
-  if (servers.length < STEAM_API_LIMIT) {
-    logger.info(`${prefix} Got ${servers.length} servers — OK`)
-    return servers
-  }
-
-  logger.warn(`${prefix} Hit API limit (${STEAM_API_LIMIT} servers), switching to sub-filters...`)
-
-  if (!children || children.length === 0) {
-    logger.warn(`${prefix} No sub-filters configured — data may be incomplete!`)
-    return servers
-  }
-
-  const allServers: SteamServer[] = []
-  const seen = new Set<string>()
-
-  for (let i = 0; i < children.length; i++) {
-    const child = children[i]
-    const childServers = await fetchWithFallback(
-      appid,
-      child.label,
-      extraFilter + child.extraFilter,
-      child.children,
-      depth + 1,
-    )
-
-    for (const s of childServers) {
-      if (!seen.has(s.addr)) {
-        seen.add(s.addr)
-        allServers.push(s)
-      }
-    }
-
-    if (i < children.length - 1) {
-      logger.info(`Waiting ${REQUEST_DELAY_MS}ms before next request...`)
-      await delay(REQUEST_DELAY_MS)
-    }
-  }
-
-  logger.info(`${prefix} Total collected after sub-filters: ${allServers.length}`)
-  return allServers
+async function fetchOnce(game: GameConfig): Promise<{ servers: SteamServer[]; complete: boolean }> {
+  const servers = await fetchSteamServers(game.appid, game.baseFilter ?? '')
+  if (servers.length < STEAM_API_LIMIT) logger.info(`[${game.name}] Got ${servers.length} servers — OK`)
+  else logger.warn(`[${game.name}] Hit API limit (${STEAM_API_LIMIT} servers) — data may be incomplete!`)
+  return { servers, complete: servers.length < NEAR_LIMIT }
 }
 
 // positive conditions are appended as is; all negated ones share one \nor\ group (NOT a AND NOT b ...)
@@ -190,13 +145,7 @@ export function dropFarms(servers: SteamServer[], label: string): SteamServer[] 
 }
 
 export async function fetchGameServers(game: GameConfig): Promise<{ servers: SteamServer[]; complete: boolean }> {
-  const fetched = game.splitOnLimit
-    ? await fetchBySplitting(game)
-    : await fetchWithFallback(game.appid, game.name, game.baseFilter ?? '', game.fallbackFilters, 0).then((servers) => ({
-        servers,
-        complete: servers.length < NEAR_LIMIT, // a merged sub-filter result is not known to be complete
-      }))
-
+  const fetched = game.splitOnLimit ? await fetchBySplitting(game) : await fetchOnce(game)
   return game.dropFarms ? { ...fetched, servers: dropFarms(fetched.servers, game.name) } : fetched
 }
 
