@@ -49,9 +49,9 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 | `map_hourly` | game × map × hour | 90 days | by month |
 | `region_hourly` | game × region × hour | forever | — |
 
-Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which we still write for before/after measurements, held the same 30 days of 15-minute points in 7.9 GB.
+Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which we still write for before/after measurements, held the same 30 days of 15-minute points in 7.9 GB. The online charts in the API and on the website are read from the tiers.
 
-**Ranks servers every day, in two ways.** At 00:10 UTC, separately for each game:
+**Ranks servers every day.** The places in the API and on the website come from rating v2 since 20 Dec 2026. Rating v1 is still computed: daily uptime, popularity and stability come from it. Both run after 00:10 UTC, separately for each game:
 
 - **v1** uses one day of data. $M$ is the median players per hour and $E$ the number of empty 15-minute slots. $P$ is the server's average place in the last three ratings, scaled from 1 (first) to 0 (last):
 
@@ -59,7 +59,7 @@ Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup lea
 \text{score}_{v1} = 0.5\cdot\frac{M}{M_{\max}} + 0.25\cdot\Bigl(1-\frac{E}{96}\Bigr) + 0.25\cdot P
 ```
 
-- **v2** runs next to v1 since 10 Dec 2026 and is built to resist boosted online. $L$ is the median of daily average players over 7 days, $U$ the share of collections with players, $L_{\text{ref}}$ the 99th percentile of $L$ in the game, and $\pi$ the penalty for anomaly flags, 1 or 0 (see below):
+- **v2** uses seven days and is built to resist boosted online. $L$ is the median of daily average players over 7 days, $U$ the share of collections with players, $L_{\text{ref}}$ the 99th percentile of $L$ in the game, and $\pi$ the penalty for anomaly flags, 1 or 0 (see below):
 
 ```math
 z = \frac{\ln(1+L)}{\ln(1+L_{\text{ref}})}, \qquad \text{score}_{v2} = (0.75\,z + 0.25\,U)\,(1-\pi)
@@ -84,16 +84,18 @@ A hard rule that fires on at least 2 of the last 7 days sets $\pi = 1$: the v2 s
 \hat y_{T+k} = \max\bigl(0,\ \ell_T + k\,b_T + s_{(T+k) \bmod m}\bigr), \qquad m \in \{24, 168\}
 ```
 
-The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204 sets. The criterion is the error of 1–24-hour forecasts, not just the next hour. An hour without a collection counts as missing data, not as zero players. Accuracy was checked with a rolling origin on data up to 10 Dec 2026: 58 forecast origins, and 30 for HW168, which needs two weeks of history. On the 7–24 h horizon for games, the MASE was 0.59 for HW168, 0.62 for SN168, 0.91 for HW24 and 1.01 for SN24. Below 1 means the model beats "same hour yesterday".
+The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204 sets. The criterion is the error of 1–24-hour forecasts, not just the next hour. An hour without a collection counts as missing data, not as zero players. Accuracy was checked with a rolling origin on data up to 10 Dec 2026: 58 forecast origins, and 30 for HW168, which needs two weeks of history. On the 7–24 h horizon for games, the MASE was 0.59 for HW168, 0.62 for SN168, 0.91 for HW24 and 1.01 for SN24. Below 1 means the model beats "same hour yesterday". The API and the website show the forecast for 7 days ahead for a game and 24 hours ahead for a server.
 
 ![DayZ: 6-day forecast of HW168 and SN24 against the actual online](docs/forecast-dayz.png)
+
+**Records events for webhooks.** The Worker writes an event when a top-100 server of a game goes offline or comes back, when a server enters the top 10 of rating v2, and when an anomaly flag becomes active. The BackEnd delivers these events to subscribers. If Steam returns a list more than a quarter shorter than the largest one of the last hour, the Worker treats it as cut short and marks no server offline.
 
 **Does not trip over itself.** Each job runs under a PostgreSQL advisory lock, and a slot that is already collected is skipped. A second Worker on the same database or a slow previous run cannot write points twice. A failed game, rating or forecast is logged and does not stop the others.
 
 ### In progress
 
-- Hourly forecast updates and the forecast in the API and on the website.
-- Moving the BackEnd's charts from the old flat table to the new tiers.
+- A list of fast-growing servers, separate from the rating. The Worker already computes it every night, and the website page is not released yet.
+- Hourly forecast updates.
 
 ## Schedule
 
