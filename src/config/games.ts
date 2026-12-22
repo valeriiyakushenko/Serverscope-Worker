@@ -60,5 +60,5 @@ export const TRACKED_GAMES: GameConfig[] = [
   { appid: 4000, name: 'Garry\'s Mod' },
   { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true },
   { appid: 440, name: 'Team Fortress 2' },
-  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden'},
+  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', fastGrowing: false },
 ]
