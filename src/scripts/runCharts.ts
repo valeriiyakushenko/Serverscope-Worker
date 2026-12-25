@@ -2,14 +2,12 @@ import 'reflect-metadata'
 import 'dotenv/config'
 
 import { AppDataSource } from '../config/database'
-import { runUpdateChartsJob, updateGameCharts, updateServerCharts } from '../jobs/updateGamesStats'
+import { runUpdateChartsJob, updateGameCharts } from '../jobs/updateGamesStats'
 
 async function main(): Promise<void> {
   await AppDataSource.initialize()
-  const now = new Date()
-  await updateServerCharts(now)
   await runUpdateChartsJob()
-  await updateGameCharts(now)
+  await updateGameCharts(new Date())
   await AppDataSource.destroy()
 }
 
