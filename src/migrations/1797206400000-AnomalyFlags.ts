@@ -1,6 +1,6 @@
 import { MigrationInterface, QueryRunner } from 'typeorm'
 
-// Anomaly flags: one row per series, UTC day and rule that fired that day; sofia/block2-spec.md, 3.7.
+// Anomaly flags: one row per series, UTC day and rule that fired that day.
 // series_type 'game' holds game_anomaly with series_id = appid, like forecasts. A new table only, no foreign key.
 // A rule is active for a server when it fired on enough days of the last 7 (hard ≥ 2, soft ≥ 3): read time, not stored.
 export class AnomalyFlags1797206400000 implements MigrationInterface {
