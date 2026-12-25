@@ -5,7 +5,7 @@ export const STATUS_TOP = 100 // server.offline and server.online: only the best
 export const RANKING_TOP = 10
 const CUT_SHARE = 0.75
 const ACTIVE_WINDOW = 7
-const ACTIVE_DAYS = { hard: 2, soft: 3 } // sofia/block2-spec.md, 3.1
+const ACTIVE_DAYS = { hard: 2, soft: 3 } // days of the last 7 a rule must fire on to be active
 
 export interface ServerEvent {
   type: 'server.offline' | 'server.online' | 'ranking.top_entered' | 'anomaly.detected'

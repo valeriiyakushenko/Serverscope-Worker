@@ -1,4 +1,4 @@
-// Online forecast models of the block 2 spec (sofia/block2-spec.md, section 2). Pure: an hourly series in, forecasts out.
+// Online forecast models: seasonal naive and additive Holt-Winters. Pure: an hourly series in, forecasts out.
 // A series has one value per hour; NaN marks an hour without any collection ("no data"), which is not 0 players.
 
 export type Model = 'SN24' | 'SN168' | 'HW24' | 'HW168'

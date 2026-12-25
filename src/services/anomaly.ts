@@ -1,5 +1,5 @@
 // Pure anomaly rules, kept free of DB imports so they can be tested against the reference numbers.
-// Spec: sofia/block2-spec.md, section 3; reference code: sofia/block2.py (point_rules, robust_z, spike_flags).
+// The numbers come from an independent reference calculation, its files are in test-reference.
 
 export type FlagClass = 'hard' | 'soft' | 'info'
 export type Rule = 'cap' | 'flat' | 'bots' | 'spike_up' | 'drop' | 'game_anomaly'
