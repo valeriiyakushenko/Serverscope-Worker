@@ -34,7 +34,7 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 
 ## What it does
 
-**Collects only servers with players, on purpose.** Steam's server list is full of fake servers that copy popular names and cannot be joined from the game. One request returns at most 10,000 servers and the API has no offset. Most fakes are always empty, so every request adds `\empty\1` ("not empty") and the Worker stores only servers with at least one player. A server missing from the answer counts as offline. We tested the full list on 18 Nov 2026. Without the filter, 8 of the 15 games hit the 10,000 limit, and DayZ alone took 94 requests and 253 s for 330,268 servers, most of them empty farms. That does not fit into a 15-minute cycle. On 11–12 Dec 2026 a collection stored 21–30 thousand servers, depending on the time of day.
+**Collects only servers with players, on purpose.** Steam's server list is full of fake servers that copy popular names and cannot be joined from the game. One request returns at most 10,000 servers and the API has no offset. Most fakes are always empty, so every request adds `\empty\1` ("not empty") and the Worker stores only servers with at least one player. A server missing from the answer counts as offline. The full list was tested on 18 Nov 2026. Without the filter, 8 of the 15 games hit the 10,000 limit, and DayZ alone took 94 requests and 253 s for 330,268 servers, most of them empty farms. That does not fit into a 15-minute cycle. On 11–12 Dec 2026 a collection stored 21–30 thousand servers, depending on the time of day.
 
 **Gets the full list when one game still hits the limit.** Even with only non-empty servers, Counter-Strike: Source returns 10,000. For that game the Worker splits the request into parts that do not overlap: by region, then by the most common map, then by a tag that halves the part. It stops when no part reaches the limit, or after 100 requests, and merges the answers by address. Then it drops fake-server farms: an IP with 50 or more servers, or with 20 or more servers that mostly repeat the same names. On 18 Nov 2026 this took 48 requests and 92 s. Of 120,929 servers, 120,738 on 286 IPs were farms and 191 real servers remained.
 
@@ -49,7 +49,7 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 | `map_hourly` | game × map × hour | 90 days | by month |
 | `region_hourly` | game × region × hour | forever | — |
 
-Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which we still write for before/after measurements, held the same 30 days of 15-minute points in 7.9 GB. The online charts in the API and on the website are read from the tiers.
+Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which is still written as a source for repairs, held the same 30 days of 15-minute points in 7.9 GB. The online charts in the API and on the website are read from the tiers.
 
 **Ranks servers every day.** The places in the API and on the website come from rating v2 since 20 Dec 2026. Rating v1 is still computed: daily uptime, popularity and stability come from it. Both run after 00:10 UTC, separately for each game:
 
@@ -65,7 +65,7 @@ Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup lea
 z = \frac{\ln(1+L)}{\ln(1+L_{\text{ref}})}, \qquad \text{score}_{v2} = (0.75\,z + 0.25\,U)\,(1-\pi)
 ```
 
-We tested both on Rust data from 4 Dec 2026 by inserting a fake server. A server that reports 5,000 players for one day takes 1st place in v1 and moves the rest of the top 100 by 34 places on average. In v2 it does not move at all, because boosting the median needs at least 4 days out of 7. Day to day, v2 is also steadier: recomputed on real data from 26 Nov to 4 Dec, 93% of the top 100 stayed in the top 100 the next day, against 75% in v1.
+Both were tested on Rust data from 4 Dec 2026 by inserting a fake server. A server that reports 5,000 players for one day takes 1st place in v1 and moves the rest of the top 100 by 34 places on average. In v2 it does not move at all, because boosting the median needs at least 4 days out of 7. Day to day, v2 is also steadier: recomputed on real data from 26 Nov to 4 Dec, 93% of the top 100 stayed in the top 100 the next day, against 75% in v1.
 
 **Flags suspicious online.** Every night the Worker checks the day that has just ended and stores every hit with its numbers and a reason:
 
@@ -88,14 +88,11 @@ The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204
 
 ![DayZ: 6-day forecast of HW168 and SN24 against the actual online](docs/forecast-dayz.png)
 
+**Finds fast-growing servers.** After the forecasts the Worker compares each server's average online of the last 3 days with its best 3 days of the 5 weeks that ended a week ago. A server gets on the list when it grew at least 1.5 times and still keeps the level. It is a separate list and does not change the rating. Counter-Strike 2 is left out, because boosted servers got into its list.
+
 **Records events for webhooks.** The Worker writes an event when a top-100 server of a game goes offline or comes back, when a server enters the top 10 of rating v2, and when an anomaly flag becomes active. The BackEnd delivers these events to subscribers. If Steam returns a list more than a quarter shorter than the largest one of the last hour, the Worker treats it as cut short and marks no server offline.
 
 **Does not trip over itself.** Each job runs under a PostgreSQL advisory lock, and a slot that is already collected is skipped. A second Worker on the same database or a slow previous run cannot write points twice. A failed game, rating or forecast is logged and does not stop the others.
-
-### In progress
-
-- A list of fast-growing servers, separate from the rating. The Worker already computes it every night, and the website page is not released yet.
-- Hourly forecast updates.
 
 ## Schedule
 
@@ -103,11 +100,11 @@ The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204
 |---|---|
 | every 15 min | collect all 15 games |
 | after the `:00` collection | 24-hour chart caches, then rollups and partition drops |
-| 00:10 daily | rating v1, anomaly flags, rating v2, then forecasts for games and top-100 servers |
+| 00:10 daily | rating v1, anomaly flags, rating v2, forecasts for games and top-100 servers, then fast-growing servers |
 
 ## Quick start
 
-You need Node.js 24 (the version in the Docker image), PostgreSQL (we run 17) and a [Steam Web API key](https://steamcommunity.com/dev/apikey).
+You need Node.js 24 (the version in the Docker image), PostgreSQL (the live site runs 17) and a [Steam Web API key](https://steamcommunity.com/dev/apikey).
 
 ```bash
 git clone https://github.com/valeriiyakushenko/Serverscope-Worker.git
@@ -119,7 +116,7 @@ node dist/scripts/seedGames.js     # runs migrations, adds the 15 games
 npm start                          # first collection at the next quarter hour
 ```
 
-`npm run dev` starts it with auto-restart. `npm test` builds the project and runs the unit tests for both rating formulas, the forecast models and the partition boundaries. Some tests check the code against reference calculations that are kept outside this repository. Without those files the tests are skipped.
+`npm run dev` starts it with auto-restart. `npm test` builds the project and runs the unit tests: splitting of server lists, both ratings, forecasts, anomaly rules, fast-growing servers, events and partition boundaries. The formulas are checked against an independent reference calculation in [`test-reference`](test-reference).
 
 > Run one Worker per database. It applies migrations on start and collects on schedule, so point it at your own database, not a shared one.
 
@@ -148,7 +145,7 @@ docker build -t serverscope-worker .
 docker run -d --env-file .env -v "$PWD/logs:/app/logs" serverscope-worker
 ```
 
-We work in `dev`. A push to `main` is a deploy: [GitHub Actions](.github/workflows/deploy.yml) builds the image and publishes it to GitHub Container Registry. On our server, Watchtower installs the new image in minutes when no collection, rating or forecast is running.
+Development happens in `dev`. A push to `main` is a deploy: [GitHub Actions](.github/workflows/deploy.yml) builds the image and publishes it to GitHub Container Registry. On the server, Watchtower installs the new image in minutes when no collection, rating or forecast is running.
 
 </details>
 
@@ -168,13 +165,14 @@ The Worker owns the schema of the collected data. It changes only through migrat
 |---|---|
 | `games` | the 15 games, current players and servers, last 24 hours by hour |
 | `servers` | one row per `(ip, query_port)`: name, map, players, bots, rank, online flag |
-| `online_records` | every 15-minute point (the old flat table, kept for measurements) |
+| `online_records` | every 15-minute point (the old flat table, a source for repairs) |
 | `online_raw`, `online_hourly`, `online_daily`, `game_hourly`, `map_hourly`, `region_hourly` | the tiered history above |
 | `storage_state` | how far each tier is rolled up |
 | `server_rankings` | rating v1, one row per server per day |
 | `server_rankings_v2` | rating v2, one row per ranked server per day |
 | `anomaly_flags` | one row per server (or game), day and rule that fired, with a reason |
 | `forecasts` | one row per series, model and forecast time, with 168 hourly values in an array |
+| `fast_growing_servers` | the daily list of fast-growing servers per game |
 | `events` | what the API sends to webhooks: top-100 servers going offline or back online, top-10 entries, new anomalies; 7 days |
 
 </details>
@@ -189,15 +187,9 @@ src/
   entities/         TypeORM entities of the original tables
   jobs/             collection, chart caches, daily rating
   migrations/       schema changes
-  services/         parsing and saving, ratings, forecasts, tiered storage
+  services/         parsing and saving, ratings, forecasts, anomaly rules, events, tiered storage
   scripts/          one-off tools: seeding games, storage measurements
 ```
-
-## Authors
-
-- **Valerii Yakushenko** ([@valeriiyakushenko](https://github.com/valeriiyakushenko)): architecture, BackEnd, Worker, database, infrastructure, rating, forecasting
-- **Sofiia Podopryhora** ([@sofiiapodopryhora](https://github.com/sofiiapodopryhora)): design, math models, rating, forecasting
-- **Yaroslav Olefirenko** ([@fineput](https://github.com/fineput)): website, public API
 
 ## License
 
