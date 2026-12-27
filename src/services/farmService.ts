@@ -20,6 +20,7 @@ export interface SlotFarms { marked: Set<string>; complete: boolean }
 // The state between two collections; a failure of the tables is bridged from here
 const remembered = new Map<number, Map<string, StoredMark>>() // the marks of each game after the last success
 const pending = new Map<number, Collection[]>() // collections not saved yet, oldest first
+let closedDay = -1 // the last day at whose start the days before it were closed
 let daysOpen = false // a finished day could not be checked: its marks are missing
 
 // False while marks that belong to finished hours are not saved. The hourly rollup waits: it would count farms as players
@@ -74,7 +75,7 @@ export async function closeFarmDays(slot: Date): Promise<void> {
   let saved = true
   for (const appid of pending.keys()) saved = saved && await savePending(appid)
   const closed = new Map<number, Map<string, StoredMark>>()
-  daysOpen = !(saved && await guarded('closing the days', async (db) => {
+  const ok = saved && await guarded('closing the days', async (db) => {
     const [rows] = await db.query<[Array<{ appid: number; ip: string; day: number; slots: number; servers: number; players: number }>, number]>(
       `DELETE FROM farm_days WHERE day < $1::date
        RETURNING appid, ip, (extract(epoch FROM day) * 1000)::float8 AS day, slots, servers_sum AS servers, players_sum::float8 AS players`,
@@ -90,8 +91,12 @@ export async function closeFarmDays(slot: Date): Promise<void> {
       closed.set(appid, marks)
       logger.info(`[appid:${appid}] Farms: closed ${days.length} address day(s), ${changed.length} mark(s) set or extended`)
     }
-  }))
-  if (!daysOpen) for (const [appid, marks] of closed) remembered.set(appid, marks)
+  })
+  if (ok) {
+    closedDay = startOfDay(slot).getTime()
+    for (const [appid, marks] of closed) remembered.set(appid, marks)
+  }
+  daysOpen = closedDay !== startOfDay(slot).getTime() // a failure later in the day leaves nothing open
 }
 
 // One collection: adds it to the day of each address, saves the marks that fired and the totals of the marked addresses

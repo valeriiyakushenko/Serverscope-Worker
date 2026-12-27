@@ -2,7 +2,7 @@ import { AppDataSource } from '../config/database'
 import { COPY_NETWORKS } from '../config/copyNetworks'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
-import { farmsSaved } from './farmService'
+import { closeFarmDays, farmsSaved } from './farmService'
 import { PlacePoint, PlaceTotal, placeTotals } from './placeTotals'
 import {
   DAY_MS,
@@ -22,6 +22,8 @@ import {
 
 const RAW_KEEP_MS = 48 * HOUR_MS
 const HOURLY_KEEP_MS = 90 * DAY_MS
+const FARM_ATTEMPTS = 6 // until 00:08 at the latest: the ratings start at 00:10 and need the last hour
+const FARM_RETRY_MS = 30_000
 
 // $1 = recorded_at, $2..$5 = one array per column
 const INSERT_POINTS_SQL = `
@@ -294,6 +296,10 @@ export async function runStorageJob(now: Date = new Date()): Promise<void> {
   logger.info('--- Starting storage job ---')
   try {
     const state = await loadState(now)
+    for (let i = 0; i < FARM_ATTEMPTS && !farmsSaved(); i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, FARM_RETRY_MS))
+      await closeFarmDays(now)
+    }
     // the hours wait, nothing is lost: points are not dropped before they are rolled up
     if (!farmsSaved()) throw new Error('farm marks of the last collections are not saved yet, hours are not rolled up')
     const hoursDoneUntil = await rollHours(state.hourly, now)

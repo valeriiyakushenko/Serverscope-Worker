@@ -154,6 +154,7 @@ test('a day whose mark could not be saved stays and is closed by the next collec
 test('a mark keeps the numbers of the latest trigger; a collection that fails is saved later, in its order', async (t) => {
   const db = fakeTables(t)
   const other: [string, number, number, number] = ['192.0.2.9', 2, 30, 20]
+  await closeFarmDays(at(0))
   await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 100, 500, 24], other), at(0))
   await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 110, 600, 30], other), at(HOUR_MS))
   await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 3, 10, 5], other), at(2 * HOUR_MS)) // marked, but nothing fires
@@ -165,7 +166,8 @@ test('a mark keeps the numbers of the latest trigger; a collection that fails is
 
   // the tables fail: the last known marks and the triggers of the answer are used, and the collection waits
   const days = db.days()
-  db.failOn('FROM farm_marks')
+  db.failOn('FROM farm_')
+  await closeFarmDays(at(3 * HOUR_MS))
   const farms = await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 3, 10, 5], ['192.0.2.7', 1, 70, 70], other), at(3 * HOUR_MS))
   assert.deepEqual(farms, { marked: new Set(['192.0.2.1', '192.0.2.7']), complete: true })
   const next = await recordFarms(730, limitsOf(730), answer(['192.0.2.7', 1, 5, 5]), at(4 * HOUR_MS))
@@ -190,11 +192,13 @@ test('a day that cannot be closed: no totals and no rollup until its marks are k
   assert.equal((await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS))).complete, false)
   const read = t.mock.method(AppDataSource, 'query', async () => [{ name: 'hourly', done_until: at(DAY_MS - HOUR_MS) }, { name: 'daily', done_until: at(0) }])
   enableStorage()
+  t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
   await runStorageJob(at(DAY_MS))
   assert.ok(read.mock.calls.every((c) => !String(c.arguments[0]).includes('INSERT'))) // hours are not rolled up
 
   db.failOn(null)
-  await closeFarmDays(at(DAY_MS + HOUR_MS / 4))
+  await runStorageJob(at(DAY_MS)) // tries again by itself, before the ratings need the hour
+  assert.ok(read.mock.calls.some((c) => String(c.arguments[0]).includes('INSERT INTO online_raw')))
   assert.equal(farmsSaved(), true)
   assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS + HOUR_MS / 4)), { marked: new Set(['192.0.2.1']), complete: true })
 })

@@ -41,6 +41,18 @@ test('totals of the game, its regions and maps match the reference; a place with
   assert.deepEqual(empty, [{ appid: 730, place: 3, players: 0, servers: 0 }]) // the region was collected
 })
 
+test('hours match the reference: a collection with farms only is 0 players, a missing one is not a collection', () => {
+  const hours = new Map<string, number[][]>()
+  for (const slot of slots) {
+    const counted = [...countedAt(slot)]
+    const hour = `${slot.slice(0, 13)}:00:00Z`
+    hours.set(hour, [...hours.get(hour) ?? [], [counted.reduce((n, s) => n + s.players, 0), counted.length]])
+  }
+  const sum = (rows: number[][], i: number): number => rows.reduce((n, r) => n + r[i], 0)
+  const got = [...hours].map(([hour, rows]) => [hour, sum(rows, 0), sum(rows, 1), Math.max(...rows.map((r) => r[0])), rows.length].join())
+  assert.deepEqual(got, csv('copies_expected_hours.csv').map((r) => r.join()))
+})
+
 test('the ranked servers match the reference', () => {
   const servers = csv('copies_input_ranked.csv').map(([id, name, farm]) => ({ serverId: Number(id), name, farm }))
   const ranked = new Set(rankedOnce(servers.filter((s) => s.farm === '0'), NETWORKS))
