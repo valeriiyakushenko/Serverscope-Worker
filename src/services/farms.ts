@@ -81,3 +81,47 @@ export function extendMark(last: FarmMark | undefined, start: number, reason: Sl
   if (last === undefined || start > last.until) return { start, until, reason }
   return until >= last.until ? { start: last.start, until, reason } : last
 }
+
+// What fired: the sums of one collection (slots = 1) or of a whole day, where the most players on one server is unknown
+export interface StoredMark extends FarmMark, AddressDay {
+  ip: string
+  playersMax: number | null
+}
+
+// `marks` holds the latest mark of every address and is kept up to date; `changed` collects what has to be saved
+function fire(marks: Map<string, StoredMark>, changed: Map<string, StoredMark>, start: number, fired: Omit<StoredMark, 'start' | 'until'>): void {
+  const last = marks.get(fired.ip)
+  const next = extendMark(last, start, fired.reason)
+  if (next === last) return
+  const mark = { ...fired, start: next.start, until: next.until }
+  marks.set(mark.ip, mark)
+  changed.set(`${mark.ip} ${mark.start}`, mark) // days far apart can leave two marks of one address
+}
+
+// Finished days of one game, in any order. Returns the marks to save
+export function markDays(days: Array<AddressDay & { ip: string; day: number }>, marks: Map<string, StoredMark>): StoredMark[] {
+  const changed = new Map<string, StoredMark>()
+  for (const { day, ip, slots, servers, players } of [...days].sort((a, b) => a.day - b.day)) {
+    const reason = dayReason({ slots, servers, players })
+    if (reason) fire(marks, changed, day + DAY_MS, { ip, reason, slots, servers, players, playersMax: null })
+  }
+  return [...changed.values()]
+}
+
+// One collection of one game at slot t. Returns the marks to save, and what the marked addresses hold in this answer,
+// those marked just now included
+export function markSlot(
+  counts: Map<string, AddressCount>, limits: FarmLimits, marks: Map<string, StoredMark>, t: number,
+): { changed: StoredMark[]; addresses: number; servers: number; players: number } {
+  const changed = new Map<string, StoredMark>()
+  const farms = { addresses: 0, servers: 0, players: 0 }
+  for (const [ip, a] of counts) {
+    const reason = slotReason(a, limits)
+    if (reason) fire(marks, changed, t, { ip, reason, slots: 1, ...a })
+    if (!isMarked(marks.get(ip), t)) continue
+    farms.addresses++
+    farms.servers += a.servers
+    farms.players += a.players
+  }
+  return { changed: [...changed.values()], ...farms }
+}
