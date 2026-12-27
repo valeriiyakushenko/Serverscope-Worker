@@ -2,18 +2,20 @@ import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
 import { DailyServer, fastGrowing, GROWTH, GrowingServer } from './fastGrowing'
+import { markedSql } from './farms'
 import { DAY_MS, startOfDay } from './storagePartitions'
 
 // Servers that never had a day with 3 players on average are not read: they cannot be listed, and as the former address
 // of a moved server they would not change its base noticeably
 const MIN_DAY_PLAYERS_SUM = 3 * 96
 
-// $1 = first day, $2 = end (exclusive), both YYYY-MM-DD, $3 = players_sum of the best day. One row per server
+// $1 = first day, $2 = end (exclusive), both YYYY-MM-DD, $3 = players_sum of the best day,
+// $4 = the calculation day: addresses marked at its start are farms. One row per server
 const SERIES_SQL = `
   SELECT s.id AS "serverId", s.appid, s.ip, s.name,
          array_agg(d.day - $1::date) AS days, array_agg(d.players_sum) AS sums
   FROM online_daily d JOIN servers s ON s.id = d.server_id
-  WHERE d.day >= $1::date AND d.day < $2::date
+  WHERE d.day >= $1::date AND d.day < $2::date AND NOT ${markedSql('s', '$4::timestamptz')}
   GROUP BY s.id
   HAVING MAX(d.players_sum) >= $3`
 
@@ -48,7 +50,7 @@ export async function findFastGrowing(dayStart: Date): Promise<Map<number, Growi
 
   const servers = new Map<number, DailyServer[]>()
   for (const r of await AppDataSource.query<Array<{ serverId: number; appid: number; ip: string; name: string; days: number[]; sums: number[] }>>(
-    SERIES_SQL, [isoDay(from), isoDay(end), MIN_DAY_PLAYERS_SUM],
+    SERIES_SQL, [isoDay(from), isoDay(end), MIN_DAY_PLAYERS_SUM, dayStart],
   )) {
     const sums = new Array<number>(GROWTH.windowDays).fill(0)
     r.days.forEach((d, i) => { sums[d] = r.sums[i] })

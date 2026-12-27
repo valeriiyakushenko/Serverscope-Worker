@@ -1,6 +1,7 @@
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { markedSql } from './farms'
 import { Forecast, forecastSeries } from './forecast'
 import { HOUR_MS, startOfHour } from './storagePartitions'
 
@@ -17,10 +18,12 @@ const GAME_SQL = `
   SELECT hour, players_sum::float8 AS players, samples FROM game_hourly
   WHERE appid = $1 AND hour >= $2 AND hour < $3`
 
-// $1 = appid, $2 = how many: the top of the latest rating v2 of the game
+// $1 = appid, $2 = how many, $3 = first forecast hour: the top of the latest rating v2 of the game. If today's rating
+// failed, the older one can still hold an address marked since
 const TOP_SQL = `
-  SELECT server_id AS id FROM server_rankings_v2
-  WHERE appid = $1 AND rank <= $2 AND calculated_at = (SELECT max(calculated_at) FROM server_rankings_v2 WHERE appid = $1)`
+  SELECT s.id FROM server_rankings_v2 r JOIN servers s ON s.id = r.server_id
+  WHERE r.appid = $1 AND r.rank <= $2 AND r.calculated_at = (SELECT max(calculated_at) FROM server_rankings_v2 WHERE appid = $1)
+    AND NOT ${markedSql('s', '$3::timestamptz')}`
 
 // $1 = server ids, $2 = first hour, $3 = end (exclusive)
 const SERVER_SQL = `
@@ -45,7 +48,7 @@ async function forecastGame(appid: number, from: Date, to: Date): Promise<number
     game[index(r.hour)] = r.players / r.samples
   }
 
-  const top = (await AppDataSource.query<Array<{ id: number }>>(TOP_SQL, [appid, TOP_SERVERS])).map((r) => r.id)
+  const top = (await AppDataSource.query<Array<{ id: number }>>(TOP_SQL, [appid, TOP_SERVERS, to])).map((r) => r.id)
   // a server without a row in an hour with collections had 0 players then
   const sums = new Map(top.map((id) => [id, new Array<number>(hours).fill(0)]))
   for (const r of await AppDataSource.query<Array<{ id: number; hour: Date; players: number }>>(SERVER_SQL, [top, from, to])) {

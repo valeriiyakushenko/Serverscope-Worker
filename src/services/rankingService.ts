@@ -1,6 +1,7 @@
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { markedSql } from './farms'
 import { RankRow, scoreServers } from './rankingScore'
 
 const CHUNK_SIZE = 500
@@ -44,6 +45,7 @@ export const COMPUTE_RANKS_SQL = `
             AND sb.hour_bucket = hs.slot_start
       WHERE s.appid = $2
         AND s.last_seen_at >= $1::timestamptz - INTERVAL '${RANKED_WITHIN}'
+        AND NOT ${markedSql('s', '$3::timestamptz')} -- farms are not ranked
     ),
     server_medians AS (
       SELECT

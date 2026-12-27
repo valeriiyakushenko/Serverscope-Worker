@@ -1,5 +1,6 @@
 import { AppDataSource } from '../config/database'
 import { logger } from '../logger'
+import { markedSql } from './farms'
 import { RANKING_TOP, STATUS_TOP, ServerEvent, TopServer, becameActive, topEnteredEvents } from './events'
 import { storageReady } from './storageService'
 
@@ -59,7 +60,8 @@ export async function findTopEntered(appid: number, rankedIds: number[]): Promis
   })
 }
 
-// day: a whole flagged UTC day, YYYY-MM-DD. A rule can become active only on a day it fired
+// day: a whole flagged UTC day, YYYY-MM-DD. A rule can become active only on a day it fired. Farms get flags, but no
+// events: neither the addresses marked during the day nor those marked by its own sums at the midnight after it
 export async function recordAnomalies(day: string): Promise<void> {
   await guarded('anomalies', undefined, async () => {
     const rows = await AppDataSource.query<Array<{
@@ -71,6 +73,7 @@ export async function recordAnomalies(day: string): Promise<void> {
                       AND p.day BETWEEN f.day - 7 AND f.day) AS "daysAgo"
        FROM anomaly_flags f JOIN servers s ON s.id = f.series_id
        WHERE f.series_type = 'server' AND f.day = $1 AND f.cls IN ('hard', 'soft')
+         AND NOT ${markedSql('s', `(f.day + 1)::timestamp AT TIME ZONE 'UTC'`)}
        ORDER BY s.id, f.rule`,
       [day],
     )
