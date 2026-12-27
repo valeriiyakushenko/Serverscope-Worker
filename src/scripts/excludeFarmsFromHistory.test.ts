@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { AppDataSource } from '../config/database'
 import { FARM } from '../services/farms'
 import { DAY_MS, HOUR_MS } from '../services/storagePartitions'
-import { AddressHour, PastMarks, SlotRow, fits, hourTotals, lastSlots, marksToSave, run } from './excludeFarmsFromHistory'
+import { AddressHour, PastMarks, SlotRow, fits, hourTotals, lastSlots, marksToSave, run, write } from './excludeFarmsFromHistory'
 
 const T = Date.UTC(2026, 11, 1)
 const LIMITS = { maxPlayers: 65, manyServers: 100 }
@@ -55,11 +55,41 @@ test('a stored hour fits its points with farms, without them, and without only a
   assert.ok(!fits(20_000, 600_000, 24_000, true))
 })
 
+test('the first save must start and end in the hour after the last one rolled up; a repeat may come later', async (t) => {
+  const end = new Date(T)
+  const change = { end, firstMark: end, marks: [], game: [], region: [], flags: [], flagDays: end, problems: [] }
+  t.mock.timers.enable({ apis: ['Date'], now: T })
+  let [saved, duringSave, repeat] = [false, 0, false]
+  t.mock.method(AppDataSource, 'transaction', async (step: (db: unknown) => Promise<void>) => {
+    saved = false
+    await step({
+      query: async (sql: string) => {
+        if (sql.startsWith('INSERT INTO storage_state')) t.mock.timers.setTime(Date.now() + duringSave)
+        if (sql.startsWith('SELECT 1 FROM storage_state')) return repeat ? [{}] : []
+        return sql.includes('pg_try_advisory') ? [{ ok: true }] : [[], 0]
+      },
+    })
+    saved = true
+  })
+  const at = async (minute: number, takes = 0): Promise<boolean> => {
+    t.mock.timers.setTime(T + minute * 60_000)
+    duringSave = takes * 60_000
+    await write(change).catch((err: Error) => assert.match(err.message, /not written: the hours are not rolled up/))
+    return saved
+  }
+  assert.equal(await at(10), true)
+  assert.equal(await at(59, 2), false)
+  assert.equal(await at(60), false)
+  repeat = true
+  assert.equal(await at(60), true)
+})
+
 test('nothing is written while a check fails, and an unknown option is refused', async (t) => {
-  t.mock.method(console, 'log', () => {})
+  const log = t.mock.method(console, 'log', () => {})
   t.mock.method(AppDataSource, 'query', async (sql: string) => (sql.includes('MIN(day)') ? [{ first: null }] : []))
   const transaction = t.mock.method(AppDataSource, 'transaction', async () => {})
   await assert.rejects(run(['--write']), /not written/)
+  assert.ok(log.mock.calls.some((c) => /^PROBLEM: the hours are not rolled up/.test(String(c.arguments[0]))))
   await assert.rejects(run(['--undo']), /nothing to undo/)
   await assert.rejects(run(['--wirte']), /usage/)
   assert.equal(transaction.mock.callCount(), 0)
