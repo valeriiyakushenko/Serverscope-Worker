@@ -5,6 +5,7 @@ export interface PlacePoint {
   map: string
   region: number
   players: number
+  counted?: boolean // false = a farm or a copy: its place was collected, but the server brings nothing
 }
 
 export interface PlaceTotal<T> {
@@ -19,9 +20,10 @@ export function placeTotals<K extends 'map' | 'region'>(points: PlacePoint[], by
   for (const p of points) {
     const key = `${p.appid}:${p[by]}`
     const total = totals.get(key) ?? { appid: p.appid, place: p[by], players: 0, servers: 0 }
+    totals.set(key, total)
+    if (p.counted === false) continue
     total.players += p.players
     total.servers++
-    totals.set(key, total)
   }
   return [...totals.values()]
 }

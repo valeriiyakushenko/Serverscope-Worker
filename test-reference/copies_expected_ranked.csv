@@ -1,0 +1,12 @@
+server_id,ranked,case
+101,1,the smallest id of a name stays
+102,0,a copy is not ranked
+205,0,the smallest id is on a marked address
+206,1,the next id stays
+207,0,a copy is not ranked
+1000,0,ids are compared as numbers: 999 stays
+999,1,ids are compared as numbers
+103,1,a name with one server
+300,1,equal names outside the list are all ranked
+301,1,equal names outside the list are all ranked
+302,0,a marked address is not ranked
