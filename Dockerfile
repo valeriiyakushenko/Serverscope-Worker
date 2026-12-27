@@ -6,7 +6,7 @@ RUN npm ci
 COPY tsconfig.json ./
 COPY src ./src
 COPY test-reference ./test-reference
-RUN npm test
+RUN npm test && find dist -name '*.test.js' -delete
 
 FROM node:24-alpine
 ENV NODE_ENV=production

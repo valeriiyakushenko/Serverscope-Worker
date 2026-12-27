@@ -1,6 +1,5 @@
 import { AppDataSource } from '../config/database'
 import { Server } from '../entities/Server'
-import { OnlineRecord } from '../entities/OnlineRecord'
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
 import { logger } from '../logger'
 import type { GameConfig } from '../config/games'
@@ -87,43 +86,15 @@ async function upsertServers(parsed: ParsedServer[]): Promise<void> {
   }
 }
 
-async function insertStats(parsed: ParsedServer[], now: Date): Promise<ServerPoint[]> {
-  const statsRepo = AppDataSource.getRepository(OnlineRecord)
-  const points: ServerPoint[] = []
-
-  for (let i = 0; i < parsed.length; i += CHUNK_SIZE) {
-    const chunk = parsed.slice(i, i + CHUNK_SIZE)
-    const conditions: string[] = []
-    const params: (string | number)[] = []
-
-    chunk.forEach((s) => {
-      params.push(s.ip, s.queryPort)
-      const len = params.length
-      conditions.push(`($${len - 1}, $${len})`)
-    })
-
-    const rows: Array<{ id: number; ip: string; query_port: number }> =
-      await AppDataSource.query(
-        `SELECT id, ip, query_port FROM servers WHERE (ip, query_port) IN (${conditions.join(', ')})`,
-        params,
-      )
-
-    const serverMap = new Map(rows.map((r) => [`${r.ip}:${r.query_port}`, r.id]))
-
-    const statsEntities = chunk
-      .map((s) => {
-        const serverId = serverMap.get(`${s.ip}:${s.queryPort}`)
-        if (serverId === undefined) return null
-        return { serverId, players: s.players, bots: s.bots, maxPlayers: s.maxPlayers, recordedAt: now }
-      })
-      .filter((s): s is NonNullable<typeof s> => s !== null)
-
-    if (statsEntities.length > 0) {
-      await statsRepo.insert(statsEntities)
-      points.push(...statsEntities)
-    }
-  }
-
+// Copies the collection just saved by upsertServers: its servers are the ones last seen at this very moment. There is no
+// index on last_seen_at, so appid keeps the search within one game
+async function insertStats(appid: number, now: Date): Promise<ServerPoint[]> {
+  const points: ServerPoint[] = await AppDataSource.query(
+    `INSERT INTO online_records (server_id, players, bots, max_players, recorded_at)
+     SELECT id, players, bots, max_players, last_seen_at FROM servers WHERE appid = $1 AND last_seen_at = $2
+     RETURNING server_id AS "serverId", players, bots, max_players AS "maxPlayers"`,
+    [appid, now],
+  )
   logger.info(`Inserted ${points.length} stats records`)
   return points
 }
@@ -165,7 +136,7 @@ export async function processServers(steamServers: SteamServer[], game: GameConf
   const top = await readTopServers(appid)
 
   await upsertServers(parsed)
-  await writePoints(await insertStats(parsed, now), now)
+  await writePoints(await insertStats(appid, now), now)
   // without the earlier marks a farm would pass for players: this collection is left out of the totals, which reads as
   // no data. The hourly totals of the game are made later from the points and the saved marks
   const totals = farms?.complete !== false

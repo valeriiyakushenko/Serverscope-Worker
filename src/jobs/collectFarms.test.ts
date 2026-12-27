@@ -44,11 +44,11 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
   })
   t.mock.method(AppDataSource, 'getRepository', () => ({
     upsert: async (rows: any[]) => { got.saved.push(...rows.map((r) => `${r.appid} ${r.ip}`)) },
-    insert: async () => {},
   }))
   t.mock.method(AppDataSource, 'query', async (sql: string, p: any[] = []) => {
     if (sql.startsWith('SELECT 1 FROM online_raw')) return over.collected ? [{}] : []
     if (sql.startsWith('UPDATE games')) { got.log.push(`saved ${p[3]}`); got.games.set(p[3], [p[0], p[1]]) }
+    if (sql.startsWith('INSERT INTO online_records')) got.log.push(`points ${p[0]}`)
     if (sql.startsWith('UPDATE servers')) return [[], 0]
     return []
   })
@@ -90,7 +90,7 @@ test('marks come before the totals, and farms and copies do not enter them', asy
   const { log, farms, games, saved, regions, maps, starts } = await collect(t, { slot: HOUR_MS / 2 })
   assert.deepEqual(log.slice(0, 2), ['close days', `steam ${TRACKED_GAMES[0].appid}`])
   assert.deepEqual(log.filter((l) => l.startsWith('farms')), ['farms 240', 'farms 730'])
-  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'farms 240', 'saved 240'])
+  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'farms 240', 'points 240', 'saved 240'])
   assert.deepEqual(farms[0].slice(2), [['192.0.2.1', '192.0.2.2'], [60, 1], [120, 2]]) // the whole answer
 
   assert.deepEqual(games.get(240), [2, 1])
