@@ -77,12 +77,19 @@ function fakeTables(t: TestContext): {
       const before = [new Map(days), new Map(marks), new Map(saved)] as const
       const statements: string[] = []
       try {
+        let aborted = false // like PostgreSQL: after an error only a return to the savepoint helps
         const db = {
-          query: (sql: string, p?: any[]) => {
+          query: async (sql: string, p?: any[]) => {
+            if (aborted) throw new Error('current transaction is aborted')
             statements.push(sql)
-            return hanging !== null && sql.includes(hanging) ? hang() : query(sql, p)
+            aborted = true
+            const rows = await (hanging !== null && sql.includes(hanging) ? hang() : query(sql, p))
+            aborted = false
+            return rows
           },
-          transaction: (inner: (db: unknown) => Promise<void>) => inner(db), // one statement inside: nothing to undo
+          transaction: async (inner: (db: unknown) => Promise<void>) => {
+            await inner(db).finally(() => { aborted = false }) // one statement inside: no rows to undo
+          },
         }
         await run(db)
         assert.match(statements[0], /^SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/) // a locked table must not hang the collection

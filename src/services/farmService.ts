@@ -12,6 +12,7 @@ import { DAY_MS, HOUR_MS, startOfDay } from './storagePartitions'
 const STATEMENT_TIMEOUT_MS = 5_000
 const STEP_LIMIT_MS = 60_000 // a connection that died without an answer never ends a statement by itself
 const CLEAR_LIMIT_MS = 10_000
+const INT_MAX = 2 ** 31 - 1 // of games.farm_players: invented players can add up to more
 const PENDING_MAX = 96 // collections of one game, a day
 
 interface Collection { limits: FarmLimits; counts: Map<string, AddressCount>; slot: Date }
@@ -174,7 +175,7 @@ async function saveCollection(appid: number, collection: Collection, marksOnly =
     )
     if (added.length > 0) await db.query(
       `INSERT INTO farm_days AS d (appid, ip, day, slots, servers_sum, players_sum)
-       SELECT $1, ip, $2::date, 1, servers, players FROM unnest($3::text[], $4::int[], $5::int[]) AS a (ip, servers, players)
+       SELECT $1, ip, $2::date, 1, servers, players FROM unnest($3::text[], $4::int[], $5::bigint[]) AS a (ip, servers, players)
        ON CONFLICT (appid, ip, day) DO UPDATE SET
          slots       = d.slots + 1,
          servers_sum = d.servers_sum + EXCLUDED.servers_sum,
@@ -184,7 +185,7 @@ async function saveCollection(appid: number, collection: Collection, marksOnly =
     marks = await readMarks(db, appid, slot.getTime())
     const farms = markSlot(counts, limits, marks, slot.getTime())
     await saveMarks(db, appid, farms.changed)
-    await db.query('UPDATE games SET farm_servers = $1, farm_players = $2 WHERE appid = $3', [farms.servers, farms.players, appid])
+    await db.query('UPDATE games SET farm_servers = $1, farm_players = $2 WHERE appid = $3', [farms.servers, Math.min(farms.players, INT_MAX), appid])
     logger.info(`[appid:${appid}] Farms: ${farms.addresses} of ${counts.size} address(es) marked, ${farms.servers} server(s), ${farms.players} player(s)`)
   })
   if (error === undefined) remembered.set(appid, marks)
