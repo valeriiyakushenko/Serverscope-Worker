@@ -98,7 +98,7 @@ function fakeTables(t: TestContext): {
 // The limits of a step pass at once
 function shortLimits(t: TestContext): void {
   const real = globalThis.setTimeout
-  t.mock.method(globalThis, 'setTimeout', (f: () => void, ms: number) => real(f, ms > 5_000 ? 30 : ms))
+  t.mock.method(globalThis, 'setTimeout', (f: () => void, ms: number) => real(f, ms > 5_000 ? 300 : ms))
 }
 
 const T = Date.UTC(2026, 11, 1)
