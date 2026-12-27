@@ -43,10 +43,13 @@ export const farmsSaved = (): boolean => !daysOpen && [...pending.values()].ever
 
 // At the limit the connection is closed, not left behind: its statement fails, so the step has really ended here. The
 // server may still finish a COMMIT it had already received; every step is therefore safe to repeat
-async function guarded(what: string, step: (db: EntityManager) => Promise<void>, limitMs = deadline - Date.now()): Promise<boolean> {
+const guarded = async (...args: Parameters<typeof attempt>): Promise<boolean> => (await attempt(...args)) === undefined
+
+// Returns the error, already logged
+async function attempt(what: string, step: (db: EntityManager) => Promise<void>, limitMs = deadline - Date.now()): Promise<Error | undefined> {
   if (limitMs <= 0) {
     logger.error(`Farms: ${what} put off, the step is out of time`)
-    return false
+    return new Error('out of time')
   }
   const runner = AppDataSource.createQueryRunner()
   let connection: { connection: { stream: Socket } } | undefined
@@ -63,15 +66,19 @@ async function guarded(what: string, step: (db: EntityManager) => Promise<void>,
       await db.query(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}; SET LOCAL idle_in_transaction_session_timeout = ${STEP_LIMIT_MS}`)
       await step(db)
     })
-    return true
+    return undefined
   } catch (err: unknown) {
-    logger.error(`Farms: ${what} failed${late ? ', no answer in time' : ''}: ${err instanceof Error ? err.message : String(err)}`)
-    return false
+    const error = err instanceof Error ? err : new Error(String(err))
+    logger.error(`Farms: ${what} failed${late ? ', no answer in time' : ''}: ${error.message}`)
+    return error
   } finally {
     clearTimeout(timer)
     await runner.release()
   }
 }
+
+// The database refuses the values themselves (SQLSTATE classes 22 and 23): the same statement will never succeed
+const isRefused = (err: unknown): boolean => /^2[23][0-9A-Z]{3}$/.test(String((err as { code?: unknown } | undefined)?.code))
 
 // The latest mark of every address of the game, without those that ran out before `from`: a trigger at `from` or later
 // starts a new mark for them anyway
@@ -137,10 +144,25 @@ async function closeDays(slot: Date): Promise<void> {
   daysOpen = closedDay !== today // a failure later in the day leaves nothing open
 }
 
-// One collection: adds it to the day of each address, saves the marks that fired and the totals of the marked addresses
-async function saveCollection(appid: number, { limits, counts, slot }: Collection): Promise<boolean> {
+// One collection: adds it to the day of each address, saves the marks that fired and the totals of the marked addresses.
+// A refused collection must not wait: it would hold up all the later ones, and with them the hourly rollup. It is left
+// out of the days, but its marks are still saved (marksOnly), or a farm first seen in it would enter the hours of the game
+async function saveCollection(appid: number, collection: Collection, marksOnly = false): Promise<boolean> {
+  const { limits, counts, slot } = collection
   let marks = new Map<string, StoredMark>()
-  const ok = await guarded(`recording appid ${appid}`, async (db) => {
+  const error = await attempt(`recording ${marksOnly ? 'only the marks of ' : ''}appid ${appid}`, async (db) => {
+    if (marksOnly) {
+      marks = await readMarks(db, appid, slot.getTime())
+      // one by one: an address refused here has no points either, and must not take the marks of the others with it
+      for (const mark of markSlot(counts, limits, marks, slot.getTime()).changed) {
+        await db.transaction((inner) => saveMarks(inner, appid, [mark])).catch((err: unknown) => {
+          if (!isRefused(err)) throw err
+          logger.error(`[appid:${appid}] Farms: the mark of ${mark.ip} is refused`)
+        })
+      }
+      await db.query('UPDATE games SET farm_servers = NULL, farm_players = NULL WHERE appid = $1', [appid])
+      return
+    }
     const addresses = [...counts.values()]
     // the slot is noted in the same transaction: a collection whose COMMIT got no answer is repeated, but added once.
     // The row also makes the repeat wait for the first attempt if the server still has it open
@@ -165,8 +187,12 @@ async function saveCollection(appid: number, { limits, counts, slot }: Collectio
     await db.query('UPDATE games SET farm_servers = $1, farm_players = $2 WHERE appid = $3', [farms.servers, farms.players, appid])
     logger.info(`[appid:${appid}] Farms: ${farms.addresses} of ${counts.size} address(es) marked, ${farms.servers} server(s), ${farms.players} player(s)`)
   })
-  if (ok) remembered.set(appid, marks)
-  return ok
+  if (error === undefined) remembered.set(appid, marks)
+  else if (!marksOnly && isRefused(error)) {
+    logger.error(`[appid:${appid}] Farms: the collection of ${slot.toISOString()} is refused and left out of the day of each address`)
+    return saveCollection(appid, collection, true)
+  }
+  return error === undefined
 }
 
 // In the order of the collections: marks cannot be set backwards

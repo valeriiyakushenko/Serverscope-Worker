@@ -23,7 +23,7 @@ function mockTransactions(t: TestContext, query: (sql: string, p: any[]) => Prom
 
 // The whole job with Steam and the database replaced
 interface Collected { log: string[]; farms: any[][]; saved: string[]; games: Map<number, number[]>; regions: any[][]; maps: any[][]; starts: Date[] }
-async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number } = {}): Promise<Collected> {
+async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number; players?: unknown[] } = {}): Promise<Collected> {
   const got: Collected = { log: [], farms: [], saved: [], games: new Map(), regions: [], maps: [], starts: [] }
   process.env.STEAM_API_KEY = 'test'
   t.mock.timers.enable({ apis: ['Date'], now: at(over.slot ?? 0) })
@@ -37,6 +37,8 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
     const copies = [5, 9, 6].map((players, i) => server(`192.0.2.${10 + i}`, 27015, players, 'ALPHA.EXAMPLE | 1', i))
     const servers = appid === 240 ? [...farm, farm[0], server('192.0.2.2', 27015)]
       : appid === 730 ? [server('192.0.2.3', 27015, 66), server('192.0.2.4', 27015), ...copies] : [server('192.0.2.3', 27015)]
+    // servers whose number of players is not a number, one of them in a copy network
+    servers.push(...(over.players ?? []).map((players, i) => ({ ...server(`192.0.2.${20 + i}`, 27015, 0, i === 0 ? 'ALPHA.EXAMPLE | 1' : 'server'), players })))
     return { data: { response: { servers } } }
   })
   t.mock.method(AppDataSource, 'getRepository', () => ({
@@ -100,6 +102,15 @@ test('marks come before the totals, and farms and copies do not enter them', asy
   assert.deepEqual(place(regions, 730), [[[3, 0, 1, 2], [2, 0, 0, 6], [1, 0, 0, 1]]])
   assert.deepEqual(place(maps, 730), [[['map 3', 'map 2'], [2, 6], [1, 1]]])
   assert.deepEqual(starts, [])
+})
+
+test('a server without a valid number of players counts as 0 players everywhere', async (t) => {
+  const { farms, games, regions, maps } = await collect(t, { slot: HOUR_MS, players: [undefined, null, 'x', -1, 1.5, NaN] })
+  assert.deepEqual(farms.map((p) => p[4].slice(-6)), [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]])
+  assert.deepEqual(farms.map((p) => p[3].slice(-6)), [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]])
+  assert.deepEqual(games.get(240), [2, 7])
+  assert.deepEqual(games.get(730), [7, 7]) // the middle of the copies with 0, 5, 6 and 9 players has 5
+  for (const rows of [...regions, ...maps]) assert.ok(rows[3].every(Number.isInteger), JSON.stringify(rows))
 })
 
 test('a slot that is already collected is not added to the days again', async (t) => {

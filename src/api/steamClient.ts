@@ -55,5 +55,14 @@ export async function fetchSteamServers(appid: number, extraFilter = ''): Promis
   const servers = response.data?.response?.servers ?? []
   logger.info(`[appid:${appid}] Fetched ${servers.length} servers`)
 
+  // everything after this adds players up: one missing number would make a whole sum NaN, which the database refuses
+  let unknown = 0
+  for (const s of servers) {
+    if (Number.isInteger(s.players) && s.players >= 0) continue
+    s.players = 0
+    unknown++
+  }
+  if (unknown > 0) logger.warn(`[appid:${appid}] ${unknown} server(s) without a valid number of players, counted as 0`)
+
   return servers
 }

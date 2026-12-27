@@ -24,7 +24,7 @@ type MarkRow = Omit<StoredMark, 'start' | 'until'> & { appid: number; started_at
 // hangOn: the statement gets no answer until the connection is closed; a COMMIT that hangs has been carried out
 function fakeTables(t: TestContext): {
   days: () => DayRow[]; marks: () => MarkRow[]; games: Map<number, unknown[]>; failOn: (part: string | null) => void
-  hangOn: (part: string | null) => void
+  hangOn: (part: string | null) => void; refuse: (ip: string | null) => void
 } {
   let days = new Map<string, DayRow>()
   let marks = new Map<string, MarkRow>()
@@ -32,9 +32,11 @@ function fakeTables(t: TestContext): {
   const saved = new Map<string, Date>()
   let failing: string | null = null
   let hanging: string | null = null
+  let refused: string | null = null
 
   const query = async (sql: string, p: any[] = []): Promise<unknown> => {
     if (failing !== null && sql.includes(failing)) throw new Error('no table')
+    if (refused !== null && sql.startsWith('INSERT') && JSON.stringify(p).includes(refused)) throw Object.assign(new Error('invalid value'), { code: '22P02' })
     if (sql.startsWith('SET LOCAL')) return []
     if (sql.startsWith('INSERT INTO storage_state')) {
       if (saved.has(p[0]) && saved.get(p[0])! >= p[1]) return []
@@ -75,12 +77,14 @@ function fakeTables(t: TestContext): {
       const before = [new Map(days), new Map(marks), new Map(saved)] as const
       const statements: string[] = []
       try {
-        await run({
+        const db = {
           query: (sql: string, p?: any[]) => {
             statements.push(sql)
             return hanging !== null && sql.includes(hanging) ? hang() : query(sql, p)
           },
-        })
+          transaction: (inner: (db: unknown) => Promise<void>) => inner(db), // one statement inside: nothing to undo
+        }
+        await run(db)
         assert.match(statements[0], /^SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/) // a locked table must not hang the collection
       } catch (err) {
         ;[days, marks] = before
@@ -92,7 +96,7 @@ function fakeTables(t: TestContext): {
     }
     return { connect: async () => ({ connection: { stream: { destroy: () => close() } } }), manager: { transaction }, release: async () => {} }
   })
-  return { days: () => [...days.values()], marks: () => [...marks.values()], games, failOn: (part) => { failing = part }, hangOn: (part) => { hanging = part } }
+  return { days: () => [...days.values()], marks: () => [...marks.values()], games, failOn: (part) => { failing = part }, hangOn: (part) => { hanging = part }, refuse: (ip) => { refused = ip } }
 }
 
 // The limits of a step pass at once
@@ -237,6 +241,30 @@ test('several collections wait and only the first can be saved: a farm seen in t
   db.failOn(null)
   await closeFarmDays(at(HOUR_MS))
   assert.deepEqual(spans(db.marks()), [['192.0.2.5', HOUR_MS / 2, HOUR_MS / 2 + FARM.keepMs, 'max']])
+})
+
+test('a collection with refused values does not hold up the later ones, and its other farms are still marked', async (t) => {
+  const db = fakeTables(t)
+  await closeFarmDays(at(0))
+  await recordFarms(730, limitsOf(730), answer(['192.0.2.8', 1, 5, 5]), at(0))
+  db.refuse('192.0.2.66')
+  const farms = await recordFarms(730, limitsOf(730), answer(['192.0.2.66', 1, 70, 70], ['192.0.2.6', 1, 70, 70], ['192.0.2.8', 1, 5, 5]), at(HOUR_MS / 4))
+  assert.deepEqual(farms, { marked: new Set(['192.0.2.66', '192.0.2.6']), complete: true })
+  assert.equal(farmsSaved(), true) // the hours are rolled up, with the mark that is saved
+  assert.deepEqual(spans(db.marks()), [['192.0.2.6', HOUR_MS / 4, HOUR_MS / 4 + FARM.keepMs, 'max']])
+  assert.deepEqual(db.games.get(730), [null, null])
+  const next = await recordFarms(730, limitsOf(730), answer(['192.0.2.6', 1, 5, 5], ['192.0.2.8', 1, 5, 5]), at(HOUR_MS / 2))
+  assert.deepEqual(next, { marked: new Set(['192.0.2.6']), complete: true })
+  assert.deepEqual(db.days().map((d) => [d.ip, d.slots]), [['192.0.2.8', 2], ['192.0.2.6', 1]])
+
+  // the tables fail while only the marks are saved: the collection waits like any other
+  db.failOn('INTO farm_marks')
+  await recordFarms(730, limitsOf(730), answer(['192.0.2.66', 1, 5, 5], ['192.0.2.5', 1, 70, 70]), at(3 * HOUR_MS / 4))
+  assert.equal(farmsSaved(), false)
+  db.failOn(null)
+  await closeFarmDays(at(HOUR_MS))
+  assert.equal(farmsSaved(), true)
+  assert.deepEqual(db.marks().map((m) => m.ip), ['192.0.2.6', '192.0.2.5'])
 })
 
 for (const part of ['INTO farm_days', 'COMMIT']) {
