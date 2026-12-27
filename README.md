@@ -36,7 +36,9 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 
 **Collects only servers with players, on purpose.** Steam's server list is full of fake servers that copy popular names and cannot be joined from the game. One request returns at most 10,000 servers and the API has no offset. Most fakes are always empty, so every request adds `\empty\1` ("not empty") and the Worker stores only servers with at least one player. A server missing from the answer counts as offline. The full list was tested on 18 Nov 2026. Without the filter, 8 of the 15 games hit the 10,000 limit, and DayZ alone took 94 requests and 253 s for 330,268 servers, most of them empty farms. That does not fit into a 15-minute cycle. On 11–12 Dec 2026 a collection stored 21–30 thousand servers, depending on the time of day.
 
-**Gets the full list when one game still hits the limit.** Even with only non-empty servers, Counter-Strike: Source returns 10,000. For that game the Worker splits the request into parts that do not overlap: by region, then by the most common map, then by a tag that halves the part. It stops when no part reaches the limit, or after 100 requests, and merges the answers by address. Then it drops fake-server farms: an IP with 50 or more servers, or with 20 or more servers that mostly repeat the same names. On 18 Nov 2026 this took 48 requests and 92 s. Of 120,929 servers, 120,738 on 286 IPs were farms and 191 real servers remained.
+**Gets the full list when one game still hits the limit.** Even with only non-empty servers, Counter-Strike: Source returns 10,000. For that game the Worker splits the request into parts that do not overlap: by region, then by the most common map, then by a tag that halves the part. It stops when no part reaches the limit, or after 100 requests, and merges the answers by address. On 18 Nov 2026 this took 48 requests and 92 s. Of 120,929 servers, 120,738 on 286 IPs were farms and 191 real servers remained.
+
+**Leaves farms out of the totals.** In Counter-Strike 2 and Counter-Strike: Source some IPs list servers with invented players. The Worker marks such an IP for 7 days when one answer shows an impossible player count, too many servers, or many servers that are all full, or when a whole day looks invented: every server full, or one player on each. Marked servers do not enter the online of the game, its maps and regions, the ratings, forecasts and events. Counter-Strike 2 farms are still saved and can be found by search. Farms of Counter-Strike: Source are not saved, only counted.
 
 **Stores the history in tiers.** Each 15-minute point is written as it arrives. After the collection at the top of each hour, the Worker rolls the points up into hours, and finished days into days:
 
@@ -131,6 +133,7 @@ npm start                          # first collection at the next quarter hour
 | `DB_PASSWORD` | yes | — | database password |
 | `DB_NAME` | yes | — | database name |
 | `STEAM_API_KEY` | yes | — | Steam Web API key |
+| `COPY_NETWORKS` | no | empty | parts of server names separated by `;`: networks that list one server under many addresses, each name counts once in the totals and ratings of Counter-Strike 2 |
 | `NODE_ENV` | no | — | `development` logs every SQL query |
 
 </details>

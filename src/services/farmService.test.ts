@@ -3,15 +3,13 @@ import { TestContext, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import axios from 'axios'
 
 import { AppDataSource } from '../config/database'
 import { FarmLimits, TRACKED_GAMES } from '../config/games'
-import { runCollectJob } from '../jobs/collectServers'
-import { closeFarmDays, recordFarms } from './farmService'
+import { closeFarmDays, farmsSaved, recordFarms } from './farmService'
 import { AddressCount, FARM, StoredMark } from './farms'
 import { DAY_MS, HOUR_MS } from './storagePartitions'
-import { enableStorage } from './storageService'
+import { enableStorage, runStorageJob } from './storageService'
 
 const REF = join(__dirname, '../../test-reference')
 const csv = (name: string): string[][] => readFileSync(join(REF, name), 'utf8').trim().split('\n').slice(1).map((line) => line.split(','))
@@ -79,12 +77,15 @@ const answer = (...list: Array<[ip: string, servers: number, players: number, pl
   new Map(list.map(([ip, servers, players, playersMax]) => [ip, { servers, players, playersMax }]))
 const spans = (rows: MarkRow[]): unknown[] => rows.map((m) => [m.ip, +m.started_at - T, +m.until - T, m.reason])
 
-test('nothing touches the tables until the migrations have run', async (t) => {
-  const transaction = t.mock.method(AppDataSource, 'transaction', async () => {})
-  await closeFarmDays(at(0))
-  await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 1, 66, 66]), at(0))
-  assert.equal(transaction.mock.callCount(), 0)
-  enableStorage() // for the tests below
+test('tables that never answered: the farms of this answer are known, but the marks are not complete', async (t) => {
+  const db = fakeTables(t)
+  db.failOn('farm_')
+  assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 1, 66, 66], ['192.0.2.2', 1, 9, 9]), at(0)), { marked: new Set(['192.0.2.1']), complete: false })
+  assert.equal(farmsSaved(), false)
+  db.failOn(null)
+  await closeFarmDays(at(HOUR_MS / 4)) // the collection that waited is saved first
+  assert.equal(farmsSaved(), true)
+  assert.deepEqual(spans(db.marks()), [['192.0.2.1', 0, FARM.keepMs, 'max']])
 })
 
 test('collections in a row leave the marks of the reference', async (t) => {
@@ -150,7 +151,7 @@ test('a day whose mark could not be saved stays and is closed by the next collec
   assert.deepEqual(spans(db.marks()), [['192.0.2.1', DAY_MS, 8 * DAY_MS, 'day_full']])
 })
 
-test('a mark keeps the numbers of the latest trigger, and a failed collection changes nothing but clears the totals', async (t) => {
+test('a mark keeps the numbers of the latest trigger; a collection that fails is saved later, in its order', async (t) => {
   const db = fakeTables(t)
   const other: [string, number, number, number] = ['192.0.2.9', 2, 30, 20]
   await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 100, 500, 24], other), at(0))
@@ -162,63 +163,38 @@ test('a mark keeps the numbers of the latest trigger, and a failed collection ch
   }])
   assert.deepEqual(db.games.get(730), [3, 10])
 
+  // the tables fail: the last known marks and the triggers of the answer are used, and the collection waits
   const days = db.days()
   db.failOn('FROM farm_marks')
-  await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 120, 700, 30], other), at(3 * HOUR_MS))
+  const farms = await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 3, 10, 5], ['192.0.2.7', 1, 70, 70], other), at(3 * HOUR_MS))
+  assert.deepEqual(farms, { marked: new Set(['192.0.2.1', '192.0.2.7']), complete: true })
+  const next = await recordFarms(730, limitsOf(730), answer(['192.0.2.7', 1, 5, 5]), at(4 * HOUR_MS))
+  assert.deepEqual(next, { marked: new Set(['192.0.2.1', '192.0.2.7']), complete: true })
   assert.deepEqual([db.marks(), db.days()], [marks, days])
   assert.deepEqual(db.games.get(730), [null, null])
+  assert.equal(farmsSaved(), false)
 
-  await recordFarms(730, limitsOf(730), answer(), at(4 * HOUR_MS)) // an empty answer is no collection
-  assert.deepEqual(db.days(), days)
+  db.failOn(null)
+  assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.7', 1, 5, 5]), at(5 * HOUR_MS)), next)
+  assert.deepEqual(spans(db.marks()).slice(1), [['192.0.2.7', 3 * HOUR_MS, 3 * HOUR_MS + FARM.keepMs, 'max']])
+  assert.deepEqual(db.days().map((d) => [d.ip, d.slots]), [['192.0.2.1', 4], ['192.0.2.9', 4], ['192.0.2.7', 3]])
+  assert.equal(farmsSaved(), true)
 })
 
-// The whole job with Steam and the database replaced: 60 servers of CS:Source on one address, dropped before saving
-async function collect(t: TestContext, over: { collected?: boolean; transaction?: () => Promise<void> } = {}): Promise<{ log: string[]; farms: any[][] }> {
-  const log: string[] = []
-  const farms: any[][] = []
-  process.env.STEAM_API_KEY = 'test'
-  t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
-  t.mock.method(axios, 'get', async (url: string) => {
-    const appid = Number(/\\appid\\(\d+)/.exec(new URL(url).searchParams.get('filter')!)![1])
-    log.push(`steam ${appid}`)
-    const server = (ip: string, port: number): object => ({ addr: `${ip}:${port}`, appid, name: 'server', players: 2, max_players: 10, region: 3, map: 'm' })
-    const farm = Array.from({ length: 60 }, (_, i) => server('192.0.2.1', 27015 + i))
-    return { data: { response: { servers: appid === 240 ? [...farm, farm[0], server('192.0.2.2', 27015)] : [server('192.0.2.3', 27015)] } } }
-  })
-  t.mock.method(AppDataSource, 'getRepository', () => ({ upsert: async () => {}, insert: async () => {} }))
-  t.mock.method(AppDataSource, 'query', async (sql: string, p: any[] = []) => {
-    if (sql.startsWith('SELECT 1 FROM online_raw')) return over.collected ? [{}] : []
-    if (sql.startsWith('UPDATE games')) log.push(`saved ${p[3]}: ${p[1]} server(s)`)
-    if (sql.startsWith('UPDATE servers')) return [[], 0]
-    return []
-  })
-  t.mock.method(AppDataSource, 'transaction', async (run: (db: unknown) => Promise<void>) => {
-    if (over.transaction) return over.transaction()
-    await run({
-      query: async (sql: string, p: any[]) => {
-        if (sql.startsWith('DELETE FROM farm_days')) { log.push('close days'); return [[], 0] }
-        if (sql.startsWith('INSERT INTO farm_days')) { log.push(`farms ${p[0]}`); farms.push(p) }
-        return []
-      },
-    })
-  })
-  await runCollectJob()
-  return { log, farms }
-}
+test('a day that cannot be closed: no totals and no rollup until its marks are known', async (t) => {
+  const db = fakeTables(t)
+  await farmDay(0)
+  db.failOn('DELETE FROM farm_days')
+  await closeFarmDays(at(DAY_MS))
+  assert.equal(farmsSaved(), false)
+  assert.equal((await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS))).complete, false)
+  const read = t.mock.method(AppDataSource, 'query', async () => [{ name: 'hourly', done_until: at(DAY_MS - HOUR_MS) }, { name: 'daily', done_until: at(0) }])
+  enableStorage()
+  await runStorageJob(at(DAY_MS))
+  assert.ok(read.mock.calls.every((c) => !String(c.arguments[0]).includes('INSERT'))) // hours are not rolled up
 
-test('days are closed before the first game; farms are counted from the whole answer, only in games that have them', async (t) => {
-  const { log, farms } = await collect(t)
-  assert.deepEqual(log.slice(0, 2), ['close days', `steam ${TRACKED_GAMES[0].appid}`])
-  assert.deepEqual(log.filter((l) => l.startsWith('farms')), ['farms 240', 'farms 730'])
-  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'saved 240: 1 server(s)', 'farms 240'])
-  assert.deepEqual(farms[0].slice(2), [['192.0.2.1', '192.0.2.2'], [60, 1], [120, 2]])
-})
-
-test('a slot that is already collected is not added to the days again', async (t) => {
-  assert.deepEqual((await collect(t, { collected: true })).log, [])
-})
-
-test('failing farm tables do not stop the collection', async (t) => {
-  const { log } = await collect(t, { transaction: async () => { throw new Error('no table') } })
-  assert.equal(log.filter((l) => l.startsWith('saved')).length, TRACKED_GAMES.length)
+  db.failOn(null)
+  await closeFarmDays(at(DAY_MS + HOUR_MS / 4))
+  assert.equal(farmsSaved(), true)
+  assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS + HOUR_MS / 4)), { marked: new Set(['192.0.2.1']), complete: true })
 })

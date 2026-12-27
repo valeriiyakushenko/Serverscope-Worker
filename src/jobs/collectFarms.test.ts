@@ -1,0 +1,103 @@
+import 'reflect-metadata'
+import { TestContext, test } from 'node:test'
+import assert from 'node:assert/strict'
+import axios from 'axios'
+
+import { COPY_NETWORKS } from '../config/copyNetworks'
+import { AppDataSource } from '../config/database'
+import { TRACKED_GAMES } from '../config/games'
+import { closeFarmDays } from '../services/farmService'
+import { HOUR_MS } from '../services/storagePartitions'
+import { enableStorage } from '../services/storageService'
+import { runCollectJob } from './collectServers'
+
+const at = (ms: number): Date => new Date(Date.UTC(2026, 11, 1) + ms)
+enableStorage()
+
+// The whole job with Steam and the database replaced
+interface Collected { log: string[]; farms: any[][]; saved: string[]; games: Map<number, number[]>; regions: any[][]; maps: any[][]; starts: Date[] }
+async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number } = {}): Promise<Collected> {
+  const got: Collected = { log: [], farms: [], saved: [], games: new Map(), regions: [], maps: [], starts: [] }
+  process.env.STEAM_API_KEY = 'test'
+  t.mock.timers.enable({ apis: ['Date'], now: at(over.slot ?? 0) })
+  t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
+  t.mock.method(axios, 'get', async (url: string) => {
+    const appid = Number(/\\appid\\(\d+)/.exec(new URL(url).searchParams.get('filter')!)![1])
+    got.log.push(`steam ${appid}`)
+    const server = (ip: string, port: number, players = 2, name = 'server', region = 3): object => ({ addr: `${ip}:${port}`, appid, name, players, max_players: 10, region, map: `map ${region}` })
+    // 60 servers on one address (one of them twice); in the other farm game also copies of one server
+    const farm = Array.from({ length: 60 }, (_, i) => server('192.0.2.1', 27015 + i, 2, `farm ${i}`, 7))
+    const copies = [5, 9, 6].map((players, i) => server(`192.0.2.${10 + i}`, 27015, players, 'ALPHA.EXAMPLE | 1', i))
+    const servers = appid === 240 ? [...farm, farm[0], server('192.0.2.2', 27015)]
+      : appid === 730 ? [server('192.0.2.3', 27015, 66), server('192.0.2.4', 27015), ...copies] : [server('192.0.2.3', 27015)]
+    return { data: { response: { servers } } }
+  })
+  t.mock.method(AppDataSource, 'getRepository', () => ({
+    upsert: async (rows: any[]) => { got.saved.push(...rows.map((r) => `${r.appid} ${r.ip}`)) },
+    insert: async () => {},
+  }))
+  t.mock.method(AppDataSource, 'query', async (sql: string, p: any[] = []) => {
+    if (sql.startsWith('SELECT 1 FROM online_raw')) return over.collected ? [{}] : []
+    if (sql.startsWith('UPDATE games')) { got.log.push(`saved ${p[3]}`); got.games.set(p[3], [p[0], p[1]]) }
+    if (sql.startsWith('UPDATE servers')) return [[], 0]
+    return []
+  })
+  t.mock.method(AppDataSource, 'transaction', async (run: (db: unknown) => Promise<void>) => run({
+    query: async (sql: string, p: any[]) => {
+      if (sql.includes('INTO map_hourly')) got.maps.push(p)
+      if (sql.includes('INTO region_hourly')) got.regions.push(p)
+      if (sql.startsWith('INSERT INTO storage_state')) got.starts.push(p[0])
+      if (over.failing && /farm_/.test(sql)) throw new Error('no table')
+      if (sql.startsWith('DELETE FROM farm_days')) { got.log.push('close days'); return [[], 0] }
+      if (sql.startsWith('INSERT INTO farm_days')) { got.log.push(`farms ${p[0]}`); got.farms.push(p) }
+      return []
+    },
+  }))
+  await runCollectJob()
+  return got
+}
+const place = (rows: any[][], appid: number): unknown => rows.filter((p) => p[1].includes(appid)).map((p) => p.slice(2))
+
+test('failing farm tables: every point is saved except those of farms that are not stored, and no totals are made', async (t) => {
+  COPY_NETWORKS.push('ALPHA.EXAMPLE')
+  const { games, saved, regions, starts } = await collect(t, { failing: true, slot: HOUR_MS / 4 })
+  assert.deepEqual(starts, [at(HOUR_MS)]) // the first whole hour without farms, saved once
+  assert.deepEqual([...games.keys()].sort(), TRACKED_GAMES.filter((g) => !g.farmLimits).map((g) => g.appid).sort())
+  assert.deepEqual(saved.filter((s) => s.startsWith('240')), ['240 192.0.2.2'])
+  assert.equal(saved.filter((s) => s.startsWith('730')).length, 5)
+  assert.deepEqual(regions.filter((p) => p[1].includes(240) || p[1].includes(730)), [])
+
+  // the tables answer again: the collections that waited are saved before the next one
+  const waited: number[] = []
+  t.mock.method(AppDataSource, 'transaction', async (run: (db: unknown) => Promise<void>) => run({
+    query: async (sql: string, p: any[]) => {
+      if (sql.startsWith('INSERT INTO farm_days')) waited.push(p[0])
+      return sql.startsWith('DELETE') ? [[], 0] : []
+    },
+  }))
+  await closeFarmDays(at(HOUR_MS / 2))
+  assert.deepEqual(waited, [240, 730])
+})
+
+test('marks come before the totals, and farms and copies do not enter them', async (t) => {
+  const { log, farms, games, saved, regions, maps, starts } = await collect(t, { slot: HOUR_MS / 2 })
+  assert.deepEqual(log.slice(0, 2), ['close days', `steam ${TRACKED_GAMES[0].appid}`])
+  assert.deepEqual(log.filter((l) => l.startsWith('farms')), ['farms 240', 'farms 730'])
+  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'farms 240', 'saved 240'])
+  assert.deepEqual(farms[0].slice(2), [['192.0.2.1', '192.0.2.2'], [60, 1], [120, 2]]) // the whole answer
+
+  assert.deepEqual(games.get(240), [2, 1])
+  assert.deepEqual(saved.filter((s) => s.startsWith('240')), ['240 192.0.2.2'])
+  assert.deepEqual(place(regions, 240), [[[7, 3], [0, 2], [0, 1]]]) // the region of the farm was collected: 0 players
+  assert.deepEqual(place(maps, 240), [[['map 3'], [2], [1]]])
+
+  assert.deepEqual(games.get(730), [8, 2]) // the ordinary server and the middle copy
+  assert.equal(saved.filter((s) => s.startsWith('730')).length, 5) // all of them stay in search
+  assert.deepEqual(place(regions, 730), [[[3, 0, 1, 2], [2, 0, 0, 6], [1, 0, 0, 1]]])
+  assert.deepEqual(place(maps, 730), [[['map 3', 'map 2'], [2, 6], [1, 1]]])
+  assert.deepEqual(starts, [])
+})
+
+test('a slot that is already collected is not added to the days again', async (t) => {
+  assert.deepEqual((await collect(t, { collected: true })).log, [])
+})

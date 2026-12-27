@@ -3,16 +3,29 @@ import type { EntityManager } from 'typeorm'
 import { AppDataSource } from '../config/database'
 import type { FarmLimits } from '../config/games'
 import { logger } from '../logger'
-import { AddressCount, StoredMark, markDays, markSlot } from './farms'
-import { DAY_MS, startOfDay } from './storagePartitions'
-import { storageReady } from './storageService'
+import { AddressCount, StoredMark, isMarked, markDays, markSlot } from './farms'
+import { DAY_MS, HOUR_MS, startOfDay } from './storagePartitions'
 
 // Keeps the marks of farm addresses. Nothing here may break or hold up a collection: each step is one transaction with
 // a limit on every statement, it logs its own failure and returns.
 const STATEMENT_TIMEOUT_MS = 5_000
+const PENDING_MAX = 96 // collections of one game, a day
+
+interface Collection { limits: FarmLimits; counts: Map<string, AddressCount>; slot: Date }
+
+// What a collection needs to know: the addresses marked at its slot, also those missing from the answer.
+// complete = false: only the farms seen in this answer are known, not the earlier marks, so no totals can be made
+export interface SlotFarms { marked: Set<string>; complete: boolean }
+
+// The state between two collections; a failure of the tables is bridged from here
+const remembered = new Map<number, Map<string, StoredMark>>() // the marks of each game after the last success
+const pending = new Map<number, Collection[]>() // collections not saved yet, oldest first
+let daysOpen = false // a finished day could not be checked: its marks are missing
+
+// False while marks that belong to finished hours are not saved. The hourly rollup waits: it would count farms as players
+export const farmsSaved = (): boolean => !daysOpen && [...pending.values()].every((queue) => queue.length === 0)
 
 async function guarded(what: string, step: (db: EntityManager) => Promise<void>): Promise<boolean> {
-  if (!storageReady()) return true // the migrations failed: there may be no tables
   try {
     await AppDataSource.transaction(async (db) => {
       await db.query(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`)
@@ -57,7 +70,11 @@ async function saveMarks(db: EntityManager, appid: number, marks: StoredMark[]):
 // Checks every day that ended before the slot, also the days left from before a stop of the Worker. The rows are
 // deleted in the same transaction, so a day is checked once, or again as a whole after a failure
 export async function closeFarmDays(slot: Date): Promise<void> {
-  await guarded('closing the days', async (db) => {
+  // a collection of yesterday that is still not saved belongs to the day that is closed now
+  let saved = true
+  for (const appid of pending.keys()) saved = saved && await savePending(appid)
+  const closed = new Map<number, Map<string, StoredMark>>()
+  daysOpen = !(saved && await guarded('closing the days', async (db) => {
     const [rows] = await db.query<[Array<{ appid: number; ip: string; day: number; slots: number; servers: number; players: number }>, number]>(
       `DELETE FROM farm_days WHERE day < $1::date
        RETURNING appid, ip, (extract(epoch FROM day) * 1000)::float8 AS day, slots, servers_sum AS servers, players_sum::float8 AS players`,
@@ -67,17 +84,19 @@ export async function closeFarmDays(slot: Date): Promise<void> {
     const firstEnd = rows.reduce((min, r) => Math.min(min, r.day), Infinity) + DAY_MS
     for (const appid of new Set(rows.map((r) => r.appid))) {
       const days = rows.filter((r) => r.appid === appid)
-      const changed = markDays(days, await readMarks(db, appid, firstEnd))
+      const marks = await readMarks(db, appid, firstEnd)
+      const changed = markDays(days, marks)
       await saveMarks(db, appid, changed)
+      closed.set(appid, marks)
       logger.info(`[appid:${appid}] Farms: closed ${days.length} address day(s), ${changed.length} mark(s) set or extended`)
     }
-  })
+  }))
+  if (!daysOpen) for (const [appid, marks] of closed) remembered.set(appid, marks)
 }
 
-// One collection: adds it to the day of each address, saves the marks that fired and the totals of the marked addresses.
-// An empty answer is skipped like the collection itself. A slot is collected once (see runCollectJob), so it is added once
-export async function recordFarms(appid: number, limits: FarmLimits, counts: Map<string, AddressCount>, slot: Date): Promise<void> {
-  if (counts.size === 0) return
+// One collection: adds it to the day of each address, saves the marks that fired and the totals of the marked addresses
+async function saveCollection(appid: number, { limits, counts, slot }: Collection): Promise<boolean> {
+  let marks = new Map<string, StoredMark>()
   const ok = await guarded(`recording appid ${appid}`, async (db) => {
     const addresses = [...counts.values()]
     await db.query(
@@ -89,13 +108,59 @@ export async function recordFarms(appid: number, limits: FarmLimits, counts: Map
          players_sum = d.players_sum + EXCLUDED.players_sum`,
       [appid, startOfDay(slot).toISOString().slice(0, 10), [...counts.keys()], addresses.map((a) => a.servers), addresses.map((a) => a.players)],
     )
-    const farms = markSlot(counts, limits, await readMarks(db, appid, slot.getTime()), slot.getTime())
+    marks = await readMarks(db, appid, slot.getTime())
+    const farms = markSlot(counts, limits, marks, slot.getTime())
     await saveMarks(db, appid, farms.changed)
     await db.query('UPDATE games SET farm_servers = $1, farm_players = $2 WHERE appid = $3', [farms.servers, farms.players, appid])
     logger.info(`[appid:${appid}] Farms: ${farms.addresses} of ${counts.size} address(es) marked, ${farms.servers} server(s), ${farms.players} player(s)`)
   })
-  // the totals of an earlier collection must not pass for this one
-  if (!ok) await guarded(`clearing appid ${appid}`, async (db) => {
-    await db.query('UPDATE games SET farm_servers = NULL, farm_players = NULL WHERE appid = $1', [appid])
+  if (ok) remembered.set(appid, marks)
+  return ok
+}
+
+// In the order of the collections: marks cannot be set backwards
+async function savePending(appid: number): Promise<boolean> {
+  const queue = pending.get(appid) ?? []
+  while (queue.length > 0) {
+    if (!await saveCollection(appid, queue[0])) return false
+    queue.shift()
+  }
+  return true
+}
+
+// Returns the farms of this collection. When the tables fail, the collection waits in memory for the next attempt, and
+// its farms come from the last known marks and the triggers of this answer. A slot is collected once (see
+// runCollectJob), so it is added once
+export async function recordFarms(appid: number, limits: FarmLimits, counts: Map<string, AddressCount>, slot: Date): Promise<SlotFarms> {
+  const queue = pending.get(appid) ?? []
+  pending.set(appid, queue)
+  queue.push({ limits, counts, slot })
+  if (queue.length > PENDING_MAX) queue.shift()
+
+  const t = slot.getTime()
+  const ok = await savePending(appid)
+  const marks = remembered.get(appid) ?? new Map<string, StoredMark>()
+  if (!ok) {
+    markSlot(counts, limits, marks, t) // extends the known marks, so the next collections see it too
+    // the totals of an earlier collection must not pass for this one
+    await guarded(`clearing appid ${appid}`, async (db) => {
+      await db.query('UPDATE games SET farm_servers = NULL, farm_players = NULL WHERE appid = $1', [appid])
+    })
+  }
+  return {
+    marked: new Set([...marks.values()].filter((m) => isMarked(m, t)).map((m) => m.ip)),
+    complete: remembered.has(appid) && !daysOpen,
+  }
+}
+
+// The first whole hour collected without farms: from here on the hours of maps are clean. Set once, a restart keeps it
+let startSaved = false
+export async function saveExclusionStart(slot: Date): Promise<void> {
+  if (startSaved) return
+  startSaved = await guarded('saving the start', async (db) => {
+    await db.query(
+      `INSERT INTO storage_state (name, done_until) VALUES ('farms_excluded', $1) ON CONFLICT (name) DO NOTHING`,
+      [new Date(Math.ceil(slot.getTime() / HOUR_MS) * HOUR_MS)],
+    )
   })
 }
