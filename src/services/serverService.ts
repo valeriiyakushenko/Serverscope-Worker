@@ -170,6 +170,11 @@ export async function processServers(steamServers: SteamServer[], game: GameConf
   // no data. The hourly totals of the game are made later from the points and the saved marks
   const totals = farms?.complete !== false
   const counted = new Set(game.copiesOnce ? countedOnce(real, COPY_NETWORKS) : real)
+  // by the place in the list: a part with a typo removes nothing
+  if (game.copiesOnce) {
+    const byPart = COPY_NETWORKS.map((part, i) => `#${i + 1}: ${real.filter((s) => s.name.includes(part) && !counted.has(s)).length}`)
+    logger.info(`[${game.name}] ${real.length - counted.size} copies left out of the totals${byPart.length > 0 ? ` (COPY_NETWORKS ${byPart.join(', ')})` : ''}`)
+  }
   if (totals) await addPlaces(all.map((s) => ({ ...s, counted: counted.has(s) })), now)
   else logger.error(`[${game.name}] Farm marks are not known, totals of this collection are skipped`)
 
