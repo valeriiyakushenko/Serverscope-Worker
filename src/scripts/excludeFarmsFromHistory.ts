@@ -21,7 +21,9 @@ import { countedPointsSql } from '../services/storageService'
 //   node dist/scripts/excludeFarmsFromHistory.js --undo     puts the old rows back
 // Safe next to a running Worker: collections go on. Only the save itself, a few seconds, takes the lock of the hourly
 // rollup and gives up if that is running. The first --write must start and end inside one hour, after the rollup of the
-// hour before: from the hour after 'farms_history_end' on, the maps know every mark. So start it at about :10.
+// hour before: from the hour after 'farms_history_end' on, maps and regions know every mark. So start it at about :10.
+// The hour of the --write itself stays mixed in map_hourly and region_hourly: they grow with every collection, and those
+// before the save did not know the marks of the past. game_hourly is rolled up after that hour, with all the marks.
 //
 // Where the old values are: *_before_farms; for the flags, rows of anomaly_flags with series_id = -appid.
 // storage_state 'farms_history' = the change is in place; its time is the first mark set by the Worker itself. Marks that
@@ -38,25 +40,21 @@ const STATE_END = 'farms_history_end'
 export interface Totals { players: number; servers: number; max: number }
 
 // Known totals of single hours, calculated apart from this code. [players, servers, most players in one collection]
+// Only of whole games: a server counts in the region it has now, so the regions of a past hour change from run to run
 type Known = [players: number, servers?: number, max?: number]
-const CHECKS: Array<{ appid: number; hour: string; farms?: Known; counted: Known; regions?: Record<number, Known> }> = [
+const CHECKS: Array<{ appid: number; hour: string; farms?: Known; counted: Known }> = [
   { appid: 240, hour: '2026-12-10T03:00:00Z', counted: [3_787] },
   { appid: 240, hour: '2026-12-24T18:00:00Z', counted: [9_344] },
   { appid: 730, hour: '2026-11-20T18:00:00Z', farms: [133_176, 19_800, 34_089], counted: [129_288, 19_384, 33_246] },
   { appid: 730, hour: '2026-12-10T03:00:00Z', farms: [24_660, 4_594, 6_252], counted: [24_302, 4_251, 6_157] },
-  {
-    appid: 730, hour: '2026-12-23T12:00:00Z', farms: [96_681, 14_328, 25_715], counted: [93_560, 13_914, 24_803],
-    regions: { [-1]: [73_107, 10_478, 19_312], 3: [7_045, 1_003, 1_831] },
-  },
-  {
-    appid: 730, hour: '2026-12-24T18:00:00Z', farms: [115_245, 16_413, 29_511], counted: [115_237, 16_411, 29_507],
-    regions: { [-1]: [89_683, 12_733, 22_848], 3: [9_907, 1_203, 2_615] },
-  },
+  { appid: 730, hour: '2026-12-23T12:00:00Z', farms: [96_681, 14_328, 25_715], counted: [93_560, 13_914, 24_803] },
+  { appid: 730, hour: '2026-12-24T18:00:00Z', farms: [115_245, 16_413, 29_511], counted: [115_237, 16_411, 29_507] },
 ]
-const TOLERANCE: Known = [10, 10, 5] // a server listed by two games moves between them
+// A server that Steam lists under another game later takes its whole past there: 1 %, but never less than these
+const TOLERANCE = [10, 10, 5]
 
-const matches = (got: Totals | undefined, want: Known): boolean =>
-  got !== undefined && [got.players, got.servers, got.max].every((x, i) => want[i] === undefined || Math.abs(x - want[i]!) <= TOLERANCE[i]!)
+export const matches = (got: Totals | undefined, want: Known): boolean =>
+  got !== undefined && [got.players, got.servers, got.max].every((x, i) => want[i] === undefined || Math.abs(x - want[i]!) <= Math.max(TOLERANCE[i]!, 0.01 * want[i]!))
 
 // ---- marks of the past
 
@@ -174,6 +172,37 @@ export interface Change {
 
 const ZERO: Totals = { players: 0, servers: 0, max: 0 }
 
+// The regions of an hour must add up to its game exactly, whatever regions the servers have now. `covered` = the points of
+// the collections that region_hourly holds. The one known gap: a server that has since moved to a region without a row in
+// that hour. Rows are not added, so it drops out of the regions; such hours are noted, and a gap above the tolerance of
+// the known totals is a problem
+export function checkRegions(covered: SlotRow[], game: Change['game'], region: Change['region']): { notes: string[]; problems: string[] } {
+  const [notes, problems]: [string[], string[]] = [[], []]
+  const byGame = (r: SlotRow): string => gameKey(r.appid, hourOf(r.slot))
+  const rows = new Map<string, Change['region']>()
+  for (const r of region) {
+    const k = gameKey(r.old.appid, r.old.hour.getTime())
+    rows.set(k, [...(rows.get(k) ?? []), r])
+  }
+  const saved = new Set(region.map((r) => regionKey(r.old.appid, r.old.hour.getTime(), r.old.region)))
+  const rowless = hourTotals(covered.filter((r) => !saved.has(regionKey(r.appid, hourOf(r.slot), r.region))), byGame, 'players', 'servers')
+  const coveredGame = hourTotals(covered, byGame, 'players', 'servers')
+  for (const { old, now } of game) {
+    const k = gameKey(old.appid, old.hour.getTime())
+    const regions = rows.get(k)
+    if (!regions) continue
+    // region_hourly may have missed a collection of the hour, then only the others can be compared
+    const want = Math.max(...regions.map((r) => r.old.samples)) < old.samples ? coveredGame.get(k) ?? ZERO : now
+    const sum = { players: regions.reduce((n, r) => n + r.now.players, 0), servers: regions.reduce((n, r) => n + r.now.servers, 0) }
+    const gap = rowless.get(k) ?? ZERO
+    const text = `${old.appid} ${old.hour.toISOString()}: the regions add up to ${sum.players} / ${sum.servers}, the game has ${want.players} / ${want.servers}`
+    const exact = sum.players + gap.players === want.players && sum.servers + gap.servers === want.servers
+    if (!exact || !matches({ ...sum, max: 0 }, [want.players, want.servers])) problems.push(text)
+    else if (gap.servers > 0) notes.push(text)
+  }
+  return { notes, problems }
+}
+
 // The rows as they were before the first write, whether it has happened or not
 const hoursSql = (table: string, region: string, join: string): string => `
   SELECT t.appid, t.hour, ${region} AS region, COALESCE(b.players_sum, t.players_sum)::float8 AS players,
@@ -233,7 +262,8 @@ async function calculate(): Promise<Change> {
     collections.set(k, Math.max(collections.get(k) ?? 0, r.samples))
   }
   const counted = hourTotals(slots, byGame, 'players', 'servers')
-  const countedRegions = hourTotals(lastSlots(slots, collections), byRegion, 'players', 'servers')
+  const covered = lastSlots(slots, collections)
+  const countedRegions = hourTotals(covered, byRegion, 'players', 'servers')
   const game = gameRows.map((old) => ({ old, now: counted.get(gameKey(old.appid, old.hour.getTime())) ?? ZERO }))
   const region = regionRows.map((old) => ({ old, now: countedRegions.get(regionKey(old.appid, old.hour.getTime(), old.region)) ?? ZERO }))
 
@@ -259,8 +289,11 @@ async function calculate(): Promise<Change> {
     const [hour, label] = [Date.parse(c.hour), `${c.appid} ${c.hour}`]
     if (c.farms) check(`${label} without farms`, noFarms.get(gameKey(c.appid, hour)), c.farms)
     check(`${label} without farms and copies`, counted.get(gameKey(c.appid, hour)), c.counted)
-    for (const [id, want] of Object.entries(c.regions ?? {})) check(`${label} region ${id}`, countedRegions.get(regionKey(c.appid, hour, Number(id))), want)
   }
+  const regions = checkRegions(covered, game, region)
+  problems.push(...regions.problems)
+  console.log(`Regions against their game, players / servers: ${regions.problems.length} hours wrong, ${regions.notes.length} with servers in a region without a row:`)
+  for (const n of regions.notes) console.log(`  ${n}`)
 
   return { end, firstMark, marks: marksToSave(past, own, firstMark), game, region, flags: await pastFlags(game, flagDays), flagDays, problems }
 }
