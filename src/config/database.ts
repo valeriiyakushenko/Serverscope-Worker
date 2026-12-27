@@ -22,6 +22,7 @@ export const AppDataSource = new DataSource({
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME,
+  connectTimeoutMS: 30_000, // by default a host that does not answer is waited for without a limit
   entities: [Server, OnlineRecord, ServerRanking, Game],
   // the schema changes only through src/migrations: an edited entity file never alters a table on its own
   synchronize: false,

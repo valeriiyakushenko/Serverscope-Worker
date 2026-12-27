@@ -3,6 +3,10 @@ import { Server } from '../entities/Server'
 import { OnlineRecord } from '../entities/OnlineRecord'
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
 import { logger } from '../logger'
+import type { GameConfig } from '../config/games'
+import { COPY_NETWORKS } from '../config/copyNetworks'
+import { countedOnce } from './copies'
+import type { SlotFarms } from './farmService'
 import { ServerPoint, addPlaces, writePoints } from './storageService'
 import { readTopServers, saveEvents } from './eventService'
 import { isCutShort, statusEvents } from './events'
@@ -135,19 +139,24 @@ async function markMissingOffline(appid: number, now: Date): Promise<void> {
 }
 
 // A failed request never reaches here (throws in collectGame); an empty response returns below without marking.
-// fetched = the request did not reach the limit
-export async function processServers(steamServers: SteamServer[], appid: number, fetched: boolean): Promise<void> {
+// fetched = the request did not reach the limit; farms = undefined for a game without them.
+// Points are saved for every server but those of `dropFarms`. The totals (games, maps, regions) take only the servers
+// that count: not on a marked address, and one per name of a copy network
+export async function processServers(steamServers: SteamServer[], game: GameConfig, fetched: boolean, farms?: SlotFarms): Promise<void> {
+  const { appid } = game
   if (!steamServers.length) {
     logger.info('No servers in API response, skipping processing')
     return
   }
 
   const now = new Date()
-  const parsed = steamServers
+  const all = steamServers
     .map((s) => parseServer(s, now))
     .filter((s): s is ParsedServer => s !== null)
+  const real = farms ? all.filter((s) => !farms.marked.has(s.ip)) : all
+  const parsed = game.dropFarms ? real : all
 
-  logger.info(`Parsed ${parsed.length}/${steamServers.length} valid servers`)
+  logger.info(`Parsed ${all.length}/${steamServers.length} valid servers${parsed === all ? '' : `, ${all.length - parsed.length} on marked addresses not saved`}`)
 
   const recent = (recentSizes.get(appid) ?? []).filter((r) => r.at > now.getTime() - SIZES_KEPT_MS)
   recentSizes.set(appid, [...recent, { at: now.getTime(), size: parsed.length }])
@@ -157,7 +166,18 @@ export async function processServers(steamServers: SteamServer[], appid: number,
 
   await upsertServers(parsed)
   await writePoints(await insertStats(parsed, now), now)
-  await addPlaces(parsed, now)
+  // without the earlier marks a farm would pass for players: this collection is left out of the totals, which reads as
+  // no data. The hourly totals of the game are made later from the points and the saved marks
+  const totals = farms?.complete !== false
+  const counted = new Set(game.copiesOnce ? countedOnce(real, COPY_NETWORKS) : real)
+  // by the place in the list: a part with a typo removes nothing
+  if (game.copiesOnce) {
+    if (COPY_NETWORKS.length === 0) logger.warn(`[${game.name}] COPY_NETWORKS is empty: every copy of a server is counted`)
+    const byPart = COPY_NETWORKS.map((part, i) => `#${i + 1}: ${real.filter((s) => s.name.includes(part) && !counted.has(s)).length}`)
+    logger.info(`[${game.name}] ${real.length - counted.size} copies left out of the totals${byPart.length > 0 ? ` (COPY_NETWORKS ${byPart.join(', ')})` : ''}`)
+  }
+  if (totals) await addPlaces(all.map((s) => ({ ...s, counted: counted.has(s) })), now)
+  else logger.error(`[${game.name}] Farm marks are not known, totals of this collection are skipped`)
 
   if (complete) {
     await markMissingOffline(appid, now)
@@ -165,24 +185,16 @@ export async function processServers(steamServers: SteamServer[], appid: number,
     logger.warn(`Server list may be incomplete (${fetched ? 'far fewer servers than in the last hour' : `${STEAM_API_LIMIT} limit`}), not marking missing servers offline`)
   }
 
-  await saveEvents(statusEvents(appid, top, new Map(parsed.map((s) => [`${s.ip}:${s.queryPort}`, s.players])), complete))
+  const watched = farms ? top.filter((s) => !farms.marked.has(s.address.slice(0, s.address.lastIndexOf(':')))) : top
+  await saveEvents(statusEvents(appid, watched, new Map(parsed.map((s) => [`${s.ip}:${s.queryPort}`, s.players])), complete))
 
-  await updateGameStats(parsed, now)
+  if (totals) await updateGameStats(appid, [...counted], now)
 }
 
-async function updateGameStats(parsed: ParsedServer[], now: Date): Promise<void> {
-  const appids = [...new Set(parsed.map((s) => s.appid))]
-
-  for (const appid of appids) {
-    // online servers = servers in this response (\empty\1: at least one player); the servers table keeps every server ever seen
-    const gameServers = parsed.filter((s) => s.appid === appid)
-    const players = gameServers.reduce((sum, s) => sum + s.players, 0)
-    const servers = gameServers.length
-
-    await AppDataSource.query(
-      `UPDATE games SET players = $1, servers = $2, updated_at = $3 WHERE appid = $4`,
-      [players, servers, now, appid],
-    )
-  }
+// online servers = servers in this response (\empty\1: at least one player); the servers table keeps every server ever seen
+async function updateGameStats(appid: number, servers: ParsedServer[], now: Date): Promise<void> {
+  await AppDataSource.query(
+    `UPDATE games SET players = $1, servers = $2, updated_at = $3 WHERE appid = $4`,
+    [servers.reduce((sum, s) => sum + s.players, 0), servers.length, now, appid],
+  )
 }
-

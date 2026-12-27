@@ -1,6 +1,7 @@
 import 'reflect-metadata'
 import 'dotenv/config'
 
+import { COPY_NETWORKS } from './config/copyNetworks'
 import { AppDataSource } from './config/database'
 import { runCollectJob } from './jobs/collectServers'
 import { runRankingJob } from './jobs/calculateRankings'
@@ -47,6 +48,8 @@ async function bootstrap(): Promise<void> {
 
   await AppDataSource.initialize()
   logger.info('Database connection established')
+
+  if (COPY_NETWORKS.length === 0) logger.warn('COPY_NETWORKS is empty: every copy of a server is counted')
 
   // A failed migration must not stop the collection: missed 15-minute points cannot be collected later.
   // Points keep going to online_records; the tiered storage and what reads it (charts, rankings) wait for the next start.

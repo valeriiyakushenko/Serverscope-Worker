@@ -1,5 +1,8 @@
 import { AppDataSource } from '../config/database'
+import { COPY_NETWORKS } from '../config/copyNetworks'
+import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { closeFarmDays, farmsSaved } from './farmService'
 import { PlacePoint, PlaceTotal, placeTotals } from './placeTotals'
 import {
   DAY_MS,
@@ -19,6 +22,8 @@ import {
 
 const RAW_KEEP_MS = 48 * HOUR_MS
 const HOURLY_KEEP_MS = 90 * DAY_MS
+const FARM_ATTEMPTS = 6 // about 3 minutes after the 00:00 collection if the database answers: the ratings start at 00:10 and need the last hour
+const FARM_RETRY_MS = 30_000
 
 // $1 = recorded_at, $2..$5 = one array per column
 const INSERT_POINTS_SQL = `
@@ -48,20 +53,55 @@ const ROLL_SERVER_HOURS_SQL = `
     players_max = EXCLUDED.players_max,
     samples     = EXCLUDED.samples`
 
+const gamesWith = (flag: 'copiesOnce' | 'dropFarms'): string => TRACKED_GAMES.filter((g) => g[flag]).map((g) => g.appid).join(', ')
+const SLOT = `date_bin('15 minutes', r.recorded_at, '2000-01-01 00:00+00')`
+
+// The points of [$1, $2) with their game and slot, and whether each one enters the totals of the game: not on an address
+// marked at that slot (farm), and of the servers with one name of a copy network ($3 = parts of the names) only the
+// middle one by players, the lower of two. The same rule as countedOnce in copies.ts. The name is the one stored now.
+// marks: farm_marks or a subquery with its columns; appids: only these games
+export const countedPointsSql = (points: string, marks = 'farm_marks', appids?: number[]): string => `
+  SELECT appid, slot, region, players, farm, NOT farm AND (copy IS NULL OR i = (n + 1) / 2) AS counted
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY appid, slot, farm, copy ORDER BY players, ip COLLATE "C", query_port) AS i,
+           count(*) OVER (PARTITION BY appid, slot, farm, copy) AS n
+    FROM (
+      SELECT s.appid, ${SLOT} AS slot, s.region, r.players, s.ip, s.query_port, m.ip IS NOT NULL AS farm,
+             CASE WHEN s.appid IN (${gamesWith('copiesOnce')})
+                   AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS part WHERE strpos(s.name, part) > 0) THEN s.name END AS copy
+      FROM ${points} r
+      JOIN servers s ON s.id = r.server_id${appids ? ` AND s.appid IN (${appids.join(', ')})` : ''}
+      LEFT JOIN ( -- marks of one address may touch or overlap: one row per slot
+        SELECT DISTINCT appid, ip, slot
+        FROM generate_series(date_bin('15 minutes', $1::timestamptz, '2000-01-01 00:00+00'), $2::timestamptz - INTERVAL '1 microsecond', INTERVAL '15 minutes') AS slot
+        JOIN ${marks} marks ON marks.started_at <= slot AND slot < marks.until
+      ) m ON m.appid = s.appid AND m.ip = s.ip AND m.slot = ${SLOT}
+      WHERE r.recorded_at >= $1 AND r.recorded_at < $2
+    ) points
+  ) numbered`
+
 // one collection of a game = one 15-minute slot. Not one recorded_at: a server listed by two games is stamped
 // with the other game's time too, and that extra stamp would count as a collection.
-const ROLL_GAME_HOURS_SQL = `
-  INSERT INTO game_hourly (appid, hour, players_sum, servers_sum, players_max, samples)
-  SELECT appid, date_trunc('hour', slot, 'UTC'), SUM(players), SUM(servers), MAX(players), COUNT(*)
-  FROM (
-    SELECT s.appid, date_bin('15 minutes', r.recorded_at, '2000-01-01 00:00+00') AS slot,
-           SUM(r.players) AS players, COUNT(*) AS servers
-    FROM online_raw r
-    JOIN servers s ON s.id = r.server_id
-    WHERE r.recorded_at >= $1 AND r.recorded_at < $2
+// A slot with farms only is a collection with 0 players. In a game whose farms are not saved it has no points at all:
+// there region_hourly knows that it happened
+export const ROLL_GAME_HOURS_SQL = `
+  WITH hours AS (
+    SELECT appid, date_trunc('hour', slot, 'UTC') AS hour, SUM(players) AS players_sum, SUM(servers) AS servers_sum,
+           MAX(players) AS players_max, COUNT(*) AS samples
+    FROM (
+      SELECT appid, slot, COALESCE(SUM(players) FILTER (WHERE counted), 0) AS players, COUNT(*) FILTER (WHERE counted) AS servers
+      FROM (${countedPointsSql('online_raw')}) points
+      GROUP BY 1, 2
+    ) collections
     GROUP BY 1, 2
-  ) collections
-  GROUP BY 1, 2
+  ), regions AS (
+    SELECT appid, hour, MAX(samples) AS samples FROM region_hourly
+    WHERE appid IN (${gamesWith('dropFarms')}) AND hour >= $1 AND hour < $2
+    GROUP BY 1, 2
+  )
+  INSERT INTO game_hourly (appid, hour, players_sum, servers_sum, players_max, samples)
+  SELECT appid, hour, COALESCE(players_sum, 0), COALESCE(servers_sum, 0), COALESCE(players_max, 0), GREATEST(hours.samples, regions.samples)
+  FROM hours FULL JOIN regions USING (appid, hour)
   ON CONFLICT (appid, hour) DO UPDATE SET
     players_sum = EXCLUDED.players_sum,
     servers_sum = EXCLUDED.servers_sum,
@@ -155,7 +195,8 @@ export async function writePoints(points: ServerPoint[], recordedAt: Date): Prom
 
 // Takes the parsed answer, not the stored points: the map is lost with the next collection, so this history does not
 // depend on online_raw. A failure loses one collection of maps and regions together: samples stays lower for both,
-// so the averages of the hour stay right
+// so the averages of the hour stay right. A region keeps its row when all its servers are farms or copies: the number
+// of collections in an hour is the largest samples of its regions
 export async function addPlaces(points: PlacePoint[], recordedAt: Date): Promise<void> {
   if (!ready) return
   const params = (rows: PlaceTotal<string | number>[]): unknown[] => [
@@ -167,7 +208,7 @@ export async function addPlaces(points: PlacePoint[], recordedAt: Date): Promise
   ]
   try {
     await AppDataSource.transaction(async (db) => {
-      await db.query(addPlacesSql('map_hourly', 'map', 'text'), params(placeTotals(points, 'map')))
+      await db.query(addPlacesSql('map_hourly', 'map', 'text'), params(placeTotals(points.filter((p) => p.counted !== false), 'map')))
       await db.query(addPlacesSql('region_hourly', 'region', 'int'), params(placeTotals(points, 'region')))
     })
   } catch (err: unknown) {
@@ -210,7 +251,7 @@ async function rollHours(from: Date, now: Date): Promise<Date> {
     await AppDataSource.query(COPY_POINTS_SQL, [from, end])
     await AppDataSource.transaction(async (db) => {
       await db.query(ROLL_SERVER_HOURS_SQL, [from, end])
-      await db.query(ROLL_GAME_HOURS_SQL, [from, end])
+      await db.query(ROLL_GAME_HOURS_SQL, [from, end, COPY_NETWORKS])
       await db.query(SET_STATE_SQL, ['hourly', end])
     })
     logger.info(`Storage: hours rolled up to ${end.toISOString()}`)
@@ -255,6 +296,12 @@ export async function runStorageJob(now: Date = new Date()): Promise<void> {
   logger.info('--- Starting storage job ---')
   try {
     const state = await loadState(now)
+    for (let i = 0; i < FARM_ATTEMPTS && !farmsSaved(); i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, FARM_RETRY_MS))
+      await closeFarmDays(now)
+    }
+    // the hours wait, nothing is lost: points are not dropped before they are rolled up
+    if (!farmsSaved()) throw new Error('farm marks of the last collections are not saved yet, hours are not rolled up')
     const hoursDoneUntil = await rollHours(state.hourly, now)
     const daysDoneUntil = await rollDays(state.daily, hoursDoneUntil)
 

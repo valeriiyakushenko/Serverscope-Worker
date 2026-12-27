@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import axios from 'axios'
 
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
-import { dropFarms, fetchGameServers, splitNode } from './collectServers'
+import { fetchGameServers, splitNode } from './collectServers'
 
 type Node = Parameters<typeof splitNode>[0]
 
@@ -65,13 +65,6 @@ test('a tag that changes from minute to minute is not used for a split', () => {
   const half = (i: number): string => (i % 2 === 0 ? '09:19' : '21:40')
   assert.deepEqual(splitNode(node, servers(20, (i) => ({ gametype: `${half(i)},${i < 3 ? 'pvp' : 'pve'}` })))![0].pos, ['\\gametype\\pve'])
   assert.equal(splitNode(node, servers(20, (i) => ({ gametype: half(i) }))), null)
-})
-
-test('farms are dropped by IP, an ordinary host stays', () => {
-  const host = (ip: string, n: number, names: number): SteamServer[] =>
-    servers(n, (i) => ({ addr: `${ip}:${27015 + i}`, name: `${ip} #${i % names}` }))
-  const ordinary = host('1.1.1.1', 20, 20)
-  assert.deepEqual(dropFarms([...host('2.2.2.2', 50, 50), ...ordinary, ...host('3.3.3.3', 20, 3)], 'test'), ordinary)
 })
 
 // Steam itself: applies the filter to the list and cuts the answer. The filter is \key\value pairs, \nor\N negates the next N

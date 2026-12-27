@@ -11,10 +11,12 @@ export interface GameConfig {
   baseFilter?: string
   // split any request that hits the 10k limit by region, then map, then gametype tag, until the list is complete
   splitOnLimit?: boolean
-  // drop fake-server farms (one IP with many copies of a few names) before saving
-  dropFarms?: boolean
-  // the game has farms: addresses whose servers report invented players
+  // the game has farms: addresses whose servers report invented players. They are left out of every total and rating
   farmLimits?: FarmLimits
+  // do not save the servers of marked addresses: a farm of this game can bring over 100 000 of them
+  dropFarms?: boolean
+  // the names of COPY_NETWORKS count once in this game
+  copiesOnce?: boolean
   // false switches off the list of fast growing servers of this game
   fastGrowing?: boolean
 }
@@ -34,5 +36,5 @@ export const TRACKED_GAMES: GameConfig[] = [
   { appid: 4000, name: 'Garry\'s Mod' },
   { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true, farmLimits: { maxPlayers: 65, manyServers: 20 } },
   { appid: 440, name: 'Team Fortress 2' },
-  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', farmLimits: { maxPlayers: 65, manyServers: 100 }, fastGrowing: false },
+  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', farmLimits: { maxPlayers: 65, manyServers: 100 }, copiesOnce: true, fastGrowing: false },
 ]

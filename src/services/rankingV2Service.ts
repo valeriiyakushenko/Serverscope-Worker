@@ -3,7 +3,10 @@ import { EntityManager } from 'typeorm'
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
 import { logger } from '../logger'
+import { COPY_NETWORKS } from '../config/copyNetworks'
+import { rankedOnce } from './copies'
 import { findTopEntered, saveEvents } from './eventService'
+import { markedSql } from './farms'
 import { DayRow, Flag, HardFlag, penalizedServers, RankedV2, rankV2 } from './rankingV2'
 import { DAY_MS } from './storagePartitions'
 
@@ -15,9 +18,11 @@ const LOCK_NOT_AVAILABLE = '55P03'
 // Soft flags (bots, spikes) cost nothing: none of the 50 checked by hand was a fake. So they are not read either
 const FLAG_PENALTY: Record<Flag, number> = { hard: 1, soft: 0 }
 
-// same rule as v1: only servers seen within 48 hours are ranked. $1 = appid, $2 = time of the run
-const RANKED_SERVERS_SQL = `
-  SELECT id AS "serverId" FROM servers WHERE appid = $1 AND last_seen_at >= $2::timestamptz - INTERVAL '48 hours'`
+// same rule as v1: only servers seen within 48 hours are ranked, without farms: addresses marked at the start of the day.
+// $1 = appid, $2 = time of the run, $3 = start of the calculation day. Exported so it can be tried on a real database
+export const RANKED_SERVERS_SQL = `
+  SELECT s.id AS "serverId", s.name FROM servers s
+  WHERE s.appid = $1 AND s.last_seen_at >= $2::timestamptz - INTERVAL '48 hours' AND NOT ${markedSql('s', '$3::timestamptz')}`
 
 // $1 = appid, $2 = window start, $3 = window end (start of the calculation day), $4 = time of the run
 const DAILY_SQL = `
@@ -113,7 +118,9 @@ export async function replaceRows(db: EntityManager, appid: number, dayStart: Da
 async function rankGame(appid: number, now: Date, dayStart: Date): Promise<void> {
   const collected = await loadCollected(appid, dayStart)
   const penalized = penalizedServers(await AppDataSource.query<HardFlag[]>(HARD_FLAGS_SQL, [appid, [...collected.keys()]]))
-  const servers = (await AppDataSource.query<Array<{ serverId: number }>>(RANKED_SERVERS_SQL, [appid, now]))
+  const seen = await AppDataSource.query<Array<{ serverId: number; name: string }>>(RANKED_SERVERS_SQL, [appid, now, dayStart])
+  const copiesOnce = TRACKED_GAMES.some((g) => g.appid === appid && g.copiesOnce)
+  const servers = (copiesOnce ? rankedOnce(seen, COPY_NETWORKS) : seen)
     .map(({ serverId }) => ({ serverId, flag: penalized.has(serverId) ? 'hard' as const : undefined }))
   const rows = await AppDataSource.query<DayRow[]>(DAILY_SQL, [appid, windowStartOf(dayStart), dayStart, now])
   const ranked = rankV2(collected, servers, rows, FLAG_PENALTY)

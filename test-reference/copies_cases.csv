@@ -1,0 +1,24 @@
+slot,name,case
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 1,three rows: the middle one
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 2,"four rows: the lower of the two in the middle, 7 and not 8 or 9"
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 3,two rows: the lower one
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 4,one row: its own number
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 5,equal players: the ip decides and is compared as text
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 6,equal players and ip: the port is compared as a number
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 7,"the map and the region are those of the counted row, not the most frequent ones"
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 8,"a marked address leaves first, then the middle row of the rest"
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 9,all rows are on a marked address: nothing is counted
+2026-12-01T00:00:00Z,ALPHA.EXAMPLE | 10,a row with 0 players is a row too
+2026-12-01T00:00:00Z,[EU] BETA • surf,the part of the name may stand anywhere
+2026-12-01T00:00:00Z,[EU] BETA • surf #2,another name of the same network is counted on its own
+2026-12-01T00:00:00Z,alpha.example | 1,"another case of letters: not the network, both are counted"
+2026-12-01T00:00:00Z,BETAMAX,only a part of the listed text: not the network
+2026-12-01T00:00:00Z,TEST SERVER,equal names outside the list are all counted
+2026-12-01T00:00:00Z,FULL SERVER,a marked address outside the networks
+2026-12-01T00:15:00Z,ALPHA.EXAMPLE | 1,the row counted before is not in the answer: the middle of the rest
+2026-12-01T00:15:00Z,ALPHA.EXAMPLE | 4,new rows appear
+2026-12-01T00:15:00Z,ALPHA.EXAMPLE | 3,a renamed row counts under its new name
+2026-12-01T00:15:00Z,ALPHA.EXAMPLE | 11,a renamed row counts under its new name
+2026-12-01T00:30:00Z,TEST SERVER,"the networks are not in the answer: 0 players, not a missing value"
+2026-12-01T01:00:00Z,ALPHA.EXAMPLE | 9,"the next hour: 15 minutes without a collection before it, and only a marked address left: 0"
+2026-12-01T02:00:00Z,,a real collection with made-up names and addresses

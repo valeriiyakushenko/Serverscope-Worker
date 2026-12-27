@@ -2,7 +2,7 @@ import { fetchSteamServers, STEAM_API_LIMIT, SteamServer } from '../api/steamCli
 import { processServers } from '../services/serverService'
 import { ensurePartitions } from '../services/storageService'
 import { countAddresses } from '../services/farms'
-import { closeFarmDays, recordFarms } from '../services/farmService'
+import { closeFarmDays, recordFarms, saveExclusionStart } from '../services/farmService'
 import { TRACKED_GAMES, GameConfig } from '../config/games'
 import { AppDataSource } from '../config/database'
 import { logger } from '../logger'
@@ -13,11 +13,6 @@ const REGIONS = [0, 1, 2, 3, 4, 5, 6, 7]
 const MAX_SPLIT_REQUESTS = 100
 // a response cut at the limit is not always exactly 10000 rows (9999 seen), so anything close counts as cut
 const NEAR_LIMIT = 9_500
-// Fake-server farm = one IP with many servers: either many copies of a few names, or simply too many to be a real host
-// (real CS:Source hosts run up to ~20 servers per IP, each with its own name; farms run 45-720)
-const FARM_MIN_SERVERS_PER_IP = 20
-const FARM_MIN_COPIES_PER_NAME = 3
-const FARM_ALWAYS_SERVERS_PER_IP = 50
 
 async function delay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
@@ -122,30 +117,6 @@ async function fetchBySplitting(game: GameConfig): Promise<{ servers: SteamServe
   return { servers: [...found.values()], complete }
 }
 
-export function dropFarms(servers: SteamServer[], label: string): SteamServer[] {
-  const byIp = new Map<string, { count: number; names: Set<string> }>()
-  for (const s of servers) {
-    const ip = s.addr.split(':')[0]
-    const entry = byIp.get(ip) ?? { count: 0, names: new Set<string>() }
-    entry.count++
-    entry.names.add(s.name)
-    byIp.set(ip, entry)
-  }
-
-  const farms = new Set(
-    [...byIp.entries()]
-      .filter(
-        ([, e]) =>
-          e.count >= FARM_ALWAYS_SERVERS_PER_IP ||
-          (e.count >= FARM_MIN_SERVERS_PER_IP && e.count >= FARM_MIN_COPIES_PER_NAME * e.names.size),
-      )
-      .map(([ip]) => ip),
-  )
-  const kept = servers.filter((s) => !farms.has(s.addr.split(':')[0]))
-  logger.info(`[${label}] Dropped ${servers.length - kept.length} farm server(s) on ${farms.size} IP(s), kept ${kept.length}`)
-  return kept
-}
-
 export async function fetchGameServers(game: GameConfig): Promise<{ servers: SteamServer[]; complete: boolean }> {
   return game.splitOnLimit ? fetchBySplitting(game) : fetchOnce(game)
 }
@@ -154,11 +125,12 @@ async function collectGame(game: GameConfig, slotStart: Date): Promise<void> {
   logger.info(`Processing game: ${game.name} (appid: ${game.appid})`)
 
   const { servers, complete } = await fetchGameServers(game)
+  // the marks go first, from the whole answer: an address marked in this collection is already left out of its totals
+  const farms = game.farmLimits && servers.length > 0
+    ? await recordFarms(game.appid, game.farmLimits, countAddresses(servers), slotStart)
+    : undefined
 
-  await processServers(game.dropFarms ? dropFarms(servers, game.name) : servers, game.appid, complete)
-
-  // from the whole answer; after the points of this game are saved, so that nothing here can delay or lose them
-  if (game.farmLimits) await recordFarms(game.appid, game.farmLimits, countAddresses(servers), slotStart)
+  await processServers(servers, game, complete, farms)
 }
 
 export async function runCollectJob(): Promise<void> {
@@ -178,6 +150,7 @@ export async function runCollectJob(): Promise<void> {
   logger.info(`--- Starting server collection job (${TRACKED_GAMES.length} game(s)) ---`)
   await ensurePartitions(new Date(startMs))
   await closeFarmDays(slotStart)
+  await saveExclusionStart(slotStart)
 
   for (let i = 0; i < TRACKED_GAMES.length; i++) {
     const game = TRACKED_GAMES[i]

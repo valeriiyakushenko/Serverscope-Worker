@@ -71,6 +71,10 @@ export function dayReason(d: AddressDay): DayReason | null {
   return null
 }
 
+// SQL for "the address of `server` is marked at `at`". Marks of one address may touch or overlap: never join them
+export const markedSql = (server: string, at: string): string =>
+  `EXISTS (SELECT 1 FROM farm_marks m WHERE m.appid = ${server}.appid AND m.ip = ${server}.ip AND m.started_at <= ${at} AND ${at} < m.until)`
+
 export const isMarked = (mark: FarmMark | undefined, t: number): boolean => mark !== undefined && mark.start <= t && t < mark.until
 
 // The latest mark of an address after a trigger at `start`: the same mark with a later end, or a new one when the last has
@@ -89,7 +93,7 @@ export interface StoredMark extends FarmMark, AddressDay {
 }
 
 // `marks` holds the latest mark of every address and is kept up to date; `changed` collects what has to be saved
-function fire(marks: Map<string, StoredMark>, changed: Map<string, StoredMark>, start: number, fired: Omit<StoredMark, 'start' | 'until'>): void {
+export function fire(marks: Map<string, StoredMark>, changed: Map<string, StoredMark>, start: number, fired: Omit<StoredMark, 'start' | 'until'>): void {
   const last = marks.get(fired.ip)
   const next = extendMark(last, start, fired.reason)
   if (next === last) return
