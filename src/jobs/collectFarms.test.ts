@@ -6,6 +6,7 @@ import axios from 'axios'
 import { COPY_NETWORKS } from '../config/copyNetworks'
 import { AppDataSource } from '../config/database'
 import { TRACKED_GAMES } from '../config/games'
+import { logger } from '../logger'
 import { closeFarmDays } from '../services/farmService'
 import { HOUR_MS } from '../services/storagePartitions'
 import { enableStorage } from '../services/storageService'
@@ -115,4 +116,20 @@ test('a server without a valid number of players counts as 0 players everywhere'
 
 test('a slot that is already collected is not added to the days again', async (t) => {
   assert.deepEqual((await collect(t, { collected: true })).log, [])
+})
+
+test('an empty list of copy networks is reported at every collection, and every server counts', async (t) => {
+  const list = COPY_NETWORKS.splice(0)
+  const warn = t.mock.method(logger, 'warn', () => {})
+  const warnings = (): number => warn.mock.calls.filter((c) => /Counter-Strike 2.*COPY_NETWORKS is empty/.test(String(c.arguments[0]))).length
+  const { games } = await collect(t, { slot: 5 * HOUR_MS / 4 })
+  assert.deepEqual(games.get(730), [22, 4])
+  assert.equal(warnings(), 1)
+  t.mock.timers.reset()
+  await collect(t, { slot: 6 * HOUR_MS / 4 })
+  assert.equal(warnings(), 2)
+  COPY_NETWORKS.push(...list)
+  t.mock.timers.reset()
+  await collect(t, { slot: 7 * HOUR_MS / 4 })
+  assert.equal(warnings(), 2)
 })

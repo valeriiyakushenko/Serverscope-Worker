@@ -40,6 +40,8 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 
 **Leaves farms out of the totals.** In Counter-Strike 2 and Counter-Strike: Source some IPs list servers with invented players. The Worker marks such an IP for 7 days when one answer shows an impossible player count, too many servers, or many servers that are all full, or when a whole day looks invented: every server full, or one player on each. Marked servers do not enter the online of the game, its maps and regions, the ratings, forecasts and events. Counter-Strike 2 farms are still saved and can be found by search. Farms of Counter-Strike: Source are not saved, only counted.
 
+**Counts one server once.** Some networks show one server under several addresses with the same name. In Counter-Strike 2 such a name counts once in the totals and has one place in rating v2. The networks are listed in `COPY_NETWORKS`.
+
 **Stores the history in tiers.** Each 15-minute point is written as it arrives. After the collection at the top of each hour, the Worker rolls the points up into hours, and finished days into days:
 
 | Table | One row | Kept | Partitioned |

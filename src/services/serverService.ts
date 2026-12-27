@@ -172,6 +172,7 @@ export async function processServers(steamServers: SteamServer[], game: GameConf
   const counted = new Set(game.copiesOnce ? countedOnce(real, COPY_NETWORKS) : real)
   // by the place in the list: a part with a typo removes nothing
   if (game.copiesOnce) {
+    if (COPY_NETWORKS.length === 0) logger.warn(`[${game.name}] COPY_NETWORKS is empty: every copy of a server is counted`)
     const byPart = COPY_NETWORKS.map((part, i) => `#${i + 1}: ${real.filter((s) => s.name.includes(part) && !counted.has(s)).length}`)
     logger.info(`[${game.name}] ${real.length - counted.size} copies left out of the totals${byPart.length > 0 ? ` (COPY_NETWORKS ${byPart.join(', ')})` : ''}`)
   }

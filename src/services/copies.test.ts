@@ -59,6 +59,13 @@ test('the ranked servers match the reference', () => {
   assert.deepEqual(servers.map((s) => [s.serverId, ranked.has(s) ? 1 : 0].join()), csv('copies_expected_ranked.csv').map((r) => r.slice(0, 2).join()))
 })
 
+test('a network with a character outside ASCII is found by exactly this character', () => {
+  const networks = parseNetworks('ALPHA.EXAMPLE;BETA \u2022')
+  const twice = (name: string): number => countedOnce([1, 2].map((queryPort) => ({ name, players: 5, ip: '192.0.2.1', queryPort })), networks).length
+  assert.equal(twice('* BETA \u2022 SURF *'), 1)
+  assert.equal(twice('* BETA \u00b7 SURF *'), 2) // a dot that looks like it
+})
+
 test('without networks every server counts, and the list is read from one line', () => {
   assert.equal(countedOnce(input, []).length, input.length)
   assert.deepEqual(parseNetworks(' ALPHA.EXAMPLE ; BETA •;; '), NETWORKS)

@@ -90,6 +90,7 @@ test('nothing is written while a check fails, and an unknown option is refused',
   const transaction = t.mock.method(AppDataSource, 'transaction', async () => {})
   await assert.rejects(run(['--write']), /not written/)
   assert.ok(log.mock.calls.some((c) => /^PROBLEM: the hours are not rolled up/.test(String(c.arguments[0]))))
+  assert.ok(log.mock.calls.some((c) => c.arguments[0] === 'PROBLEM: COPY_NETWORKS is empty'))
   await assert.rejects(run(['--undo']), /nothing to undo/)
   await assert.rejects(run(['--wirte']), /usage/)
   assert.equal(transaction.mock.callCount(), 0)
