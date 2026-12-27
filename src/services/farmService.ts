@@ -23,6 +23,14 @@ const pending = new Map<number, Collection[]>() // collections not saved yet, ol
 let closedDay = -1 // the last day at whose start the days before it were closed
 let daysOpen = false // a finished day could not be checked: its marks are missing
 
+// The retries of the rollup can meet the next collection: two steps at once would save one collection twice
+let lastStep: Promise<unknown> = Promise.resolve()
+function inTurn<T>(step: () => Promise<T>): Promise<T> {
+  const run = lastStep.then(step)
+  lastStep = run.catch(() => undefined)
+  return run
+}
+
 // False while marks that belong to finished hours are not saved. The hourly rollup waits: it would count farms as players
 export const farmsSaved = (): boolean => !daysOpen && [...pending.values()].every((queue) => queue.length === 0)
 
@@ -70,7 +78,9 @@ async function saveMarks(db: EntityManager, appid: number, marks: StoredMark[]):
 
 // Checks every day that ended before the slot, also the days left from before a stop of the Worker. The rows are
 // deleted in the same transaction, so a day is checked once, or again as a whole after a failure
-export async function closeFarmDays(slot: Date): Promise<void> {
+export const closeFarmDays = (slot: Date): Promise<void> => inTurn(() => closeDays(slot))
+
+async function closeDays(slot: Date): Promise<void> {
   // a collection of yesterday that is still not saved belongs to the day that is closed now
   let saved = true
   for (const appid of pending.keys()) saved = saved && await savePending(appid)
@@ -136,7 +146,10 @@ async function savePending(appid: number): Promise<boolean> {
 // Returns the farms of this collection. When the tables fail, the collection waits in memory for the next attempt, and
 // its farms come from the last known marks and the triggers of this answer. A slot is collected once (see
 // runCollectJob), so it is added once
-export async function recordFarms(appid: number, limits: FarmLimits, counts: Map<string, AddressCount>, slot: Date): Promise<SlotFarms> {
+export const recordFarms = (appid: number, limits: FarmLimits, counts: Map<string, AddressCount>, slot: Date): Promise<SlotFarms> =>
+  inTurn(() => record(appid, limits, counts, slot))
+
+async function record(appid: number, limits: FarmLimits, counts: Map<string, AddressCount>, slot: Date): Promise<SlotFarms> {
   const queue = pending.get(appid) ?? []
   pending.set(appid, queue)
   queue.push({ limits, counts, slot })

@@ -183,6 +183,16 @@ test('a mark keeps the numbers of the latest trigger; a collection that fails is
   assert.equal(farmsSaved(), true)
 })
 
+test('a retry that meets the next collection does not save a collection twice', async (t) => {
+  const db = fakeTables(t)
+  await closeFarmDays(at(0))
+  db.failOn('INTO farm_days')
+  await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 1, 5, 5]), at(0))
+  db.failOn(null)
+  await Promise.all([closeFarmDays(at(HOUR_MS / 4)), recordFarms(730, limitsOf(730), answer(['192.0.2.1', 1, 5, 5]), at(HOUR_MS / 4))])
+  assert.deepEqual(db.days().map((d) => d.slots), [2])
+})
+
 test('a day that cannot be closed: no totals and no rollup until its marks are known', async (t) => {
   const db = fakeTables(t)
   await farmDay(0)

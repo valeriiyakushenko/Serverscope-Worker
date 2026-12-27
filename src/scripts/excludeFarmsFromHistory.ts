@@ -6,7 +6,7 @@ import type { EntityManager } from 'typeorm'
 import { COPY_NETWORKS } from '../config/copyNetworks'
 import { AppDataSource } from '../config/database'
 import { FarmLimits, TRACKED_GAMES } from '../config/games'
-import { FlagRow, GAME_SQL, GameHour, gameSeries } from '../services/anomalyService'
+import { FlagRow, GameHour, gameSeries } from '../services/anomalyService'
 import { FARM, StoredMark, fire, markDays, slotReason } from '../services/farms'
 import { SERIES_START } from '../services/forecastService'
 import { DAY_MS, HOUR_MS, startOfDay } from '../services/storagePartitions'
@@ -19,20 +19,20 @@ import { countedPointsSql } from '../services/storageService'
 //   node dist/scripts/excludeFarmsFromHistory.js            reads only: checks the known numbers and prints the change
 //   node dist/scripts/excludeFarmsFromHistory.js --write    saves it in one transaction; a second run changes nothing
 //   node dist/scripts/excludeFarmsFromHistory.js --undo     puts the old rows back
-// Safe next to a running Worker: it takes none of its locks, and the Worker does not write hours that are over.
+// Safe next to a running Worker: collections go on. Only the save itself, a few seconds, takes the lock of the hourly
+// rollup and gives up if that is running, so start it between :10 and :50 of an hour.
 //
 // Where the old values are: *_before_farms; for the flags, rows of anomaly_flags with series_id = -appid.
 // storage_state 'farms_history' = the change is in place; its time is the first mark set by the Worker itself. Marks that
 // start earlier come from this script: the past is marked by hourly rows, whose means stand in for single collections.
-// 'farms_history_end', 'farms_history_flags' = how far the hours and the flags are changed, the same for a second run.
+// 'farms_history_end' = how far the hours and the flags are changed, the same for a second run.
 
 const GAMES = TRACKED_GAMES.filter((g) => g.farmLimits !== undefined)
 const APPIDS = GAMES.map((g) => g.appid)
-const LOCK = 7
+const LOCK_STORAGE = 2 // the same as in index.ts
 const STATE_EXCLUDED = 'farms_excluded'
 const STATE_HISTORY = 'farms_history'
 const STATE_END = 'farms_history_end'
-const STATE_FLAGS = 'farms_history_flags'
 
 export interface Totals { players: number; servers: number; max: number }
 
@@ -194,9 +194,8 @@ async function calculate(): Promise<Change> {
   const excluded = states.get(STATE_EXCLUDED)
   if (!excluded) problems.push('the Worker does not leave farms out yet: the hours after this run would bring them back')
   else if (end < excluded) problems.push(`hours are rolled up only to ${end.toISOString()}, run again after ${excluded.toISOString()}`)
-  // up to the last flagged day, not only to the end: a day after it was compared with a past full of farms
-  const flagDays = states.get(STATE_FLAGS) ?? states.get('flags') ?? new Date(0)
-  if (flagDays < startOfDay(end)) problems.push('the anomaly flags of the days before are not calculated yet')
+  const flagDays = startOfDay(end)
+  if ((states.get('flags') ?? new Date(0)) < flagDays) problems.push('the anomaly flags of the days before are not calculated yet')
   if (COPY_NETWORKS.length === 0) problems.push('COPY_NETWORKS is empty')
 
   const own = await AppDataSource.query<Array<{ appid: number; ip: string; started_at: Date; until: Date }>>(
@@ -235,8 +234,8 @@ async function calculate(): Promise<Change> {
   const all = hourTotals(slots, byGame, 'allPlayers', 'allServers')
   for (const { old, now } of game) {
     const t = all.get(gameKey(old.appid, old.hour.getTime())) ?? ZERO
-    // the hour before the first clean one was already rolled up by the new version
-    const clean = excluded !== undefined && old.hour.getTime() >= excluded.getTime() - HOUR_MS
+    // the new version also rolled up the hour before the first clean one, and more if the old one had stopped earlier
+    const clean = excluded !== undefined && old.hour.getTime() >= excluded.getTime() - DAY_MS
     if (!fits(old.players, t.players, now.players, clean)) {
       problems.push(`${old.appid} ${old.hour.toISOString()}: the points give ${now.players} to ${t.players} players, the stored row has ${old.players}`)
     }
@@ -257,7 +256,7 @@ async function calculate(): Promise<Change> {
     for (const [id, want] of Object.entries(c.regions ?? {})) check(`${label} region ${id}`, countedRegions.get(regionKey(c.appid, hour, Number(id))), want)
   }
 
-  return { end, firstMark, marks: marksToSave(past, own, firstMark), game, region, flags: await pastFlags(game, end, flagDays), flagDays, problems }
+  return { end, firstMark, marks: marksToSave(past, own, firstMark), game, region, flags: await pastFlags(game, flagDays), flagDays, problems }
 }
 
 // The history of marks joins the marks of the Worker: a span that reaches into one of them ends where that one starts
@@ -271,14 +270,13 @@ export function marksToSave(past: Map<number, PastMarks>, own: Array<{ appid: nu
   return [...past].flatMap(([appid, p]) => [...p.spans.values()].map((m) => ({ ...m, appid, until: Math.min(m.until, next.get(`${appid} ${m.ip}`) ?? Infinity) })))
 }
 
-// game_anomaly of every flagged day, from the new totals and the hours the Worker has made since
-async function pastFlags(game: Change['game'], end: Date, flagDays: Date): Promise<FlagRow[]> {
+// game_anomaly of every flagged day before the end, from the new totals
+async function pastFlags(game: Change['game'], flagDays: Date): Promise<FlagRow[]> {
   const [{ first }] = await AppDataSource.query<Array<{ first: Date | null }>>(`SELECT MIN(day)::timestamp AT TIME ZONE 'UTC' AS first FROM anomaly_flags`)
   if (!first) return []
   const flags: FlagRow[] = []
   for (const appid of APPIDS) {
     const hours: GameHour[] = game.filter((g) => g.old.appid === appid).map((g) => ({ hour: g.old.hour, players: g.now.players, samples: g.old.samples }))
-    if (flagDays > end) hours.push(...await AppDataSource.query<GameHour[]>(GAME_SQL, [appid, end, flagDays]))
     for (let t = first.getTime(); t < flagDays.getTime(); t += DAY_MS) {
       const { flag } = gameSeries(appid, new Date(t), hours)
       if (flag) flags.push({ ...flag, value: { ...flag.value, day: new Date(t).toISOString().slice(0, 10) } })
@@ -289,8 +287,8 @@ async function pastFlags(game: Change['game'], end: Date, flagDays: Date): Promi
 
 async function lock(db: EntityManager): Promise<void> {
   await db.query(`SET LOCAL lock_timeout = '10s'`)
-  const [{ ok }] = await db.query<Array<{ ok: boolean }>>('SELECT pg_try_advisory_xact_lock($1) AS ok', [LOCK])
-  if (!ok) throw new Error('another run is in progress')
+  const [{ ok }] = await db.query<Array<{ ok: boolean }>>('SELECT pg_try_advisory_xact_lock($1) AS ok', [LOCK_STORAGE])
+  if (!ok) throw new Error('the hourly rollup or another run is in progress, try again in a few minutes')
 }
 
 const rowsUpdated = async (db: EntityManager, sql: string, params: unknown[]): Promise<number> => (await db.query<[unknown, number]>(sql, params))[1]
@@ -335,15 +333,15 @@ async function write(change: Change): Promise<void> {
        ON CONFLICT DO NOTHING`,
       [JSON.stringify(change.marks.map((m) => ({ ...m, started_at: new Date(m.start), until: new Date(m.until) })))],
     )
-    await db.query('INSERT INTO storage_state (name, done_until) VALUES ($1, $2), ($3, $4), ($5, $6) ON CONFLICT (name) DO NOTHING',
-      [STATE_HISTORY, change.firstMark, STATE_FLAGS, change.flagDays, STATE_END, change.end])
+    await db.query('INSERT INTO storage_state (name, done_until) VALUES ($1, $2), ($3, $4) ON CONFLICT (name) DO NOTHING',
+      [STATE_HISTORY, change.firstMark, STATE_END, change.end])
   })
 }
 
 async function undo(): Promise<void> {
   const states = await readStates()
-  const [firstMark, flagDays] = [states.get(STATE_HISTORY), states.get(STATE_FLAGS)]
-  if (!firstMark || !flagDays) throw new Error('nothing to undo: the history was not changed')
+  const [firstMark, end] = [states.get(STATE_HISTORY), states.get(STATE_END)]
+  if (!firstMark || !end) throw new Error('nothing to undo: the history was not changed')
   await AppDataSource.transaction(async (db) => {
     await lock(db)
     for (const table of ['game_hourly', 'region_hourly']) {
@@ -356,7 +354,7 @@ async function undo(): Promise<void> {
     }
     await db.query(
       `DELETE FROM anomaly_flags WHERE series_type = 'game' AND rule = 'game_anomaly' AND series_id IN (${APPIDS.join(', ')}) AND day < $1`,
-      [flagDays.toISOString().slice(0, 10)],
+      [startOfDay(end).toISOString().slice(0, 10)],
     )
     const flags = await rowsUpdated(db, `UPDATE anomaly_flags SET series_id = -series_id WHERE series_type = 'game' AND series_id < 0`, [])
     console.log(`anomaly_flags: ${flags} rows put back`)
@@ -366,7 +364,7 @@ async function undo(): Promise<void> {
     const gone = await rowsUpdated(db, 'DELETE FROM farm_marks WHERE started_at < $1 AND until < $2', [firstMark, own])
     const cut = await rowsUpdated(db, 'UPDATE farm_marks SET started_at = $1 WHERE started_at < $1', [firstMark])
     console.log(`farm_marks: ${gone} marks of the past deleted, ${cut} extended by the Worker cut to its part`)
-    await db.query('DELETE FROM storage_state WHERE name IN ($1, $2, $3)', [STATE_HISTORY, STATE_FLAGS, STATE_END])
+    await db.query('DELETE FROM storage_state WHERE name IN ($1, $2)', [STATE_HISTORY, STATE_END])
   })
 }
 

@@ -22,7 +22,7 @@ import {
 
 const RAW_KEEP_MS = 48 * HOUR_MS
 const HOURLY_KEEP_MS = 90 * DAY_MS
-const FARM_ATTEMPTS = 6 // until 00:08 at the latest: the ratings start at 00:10 and need the last hour
+const FARM_ATTEMPTS = 6 // about 3 minutes after the 00:00 collection: the ratings start at 00:10 and need the last hour
 const FARM_RETRY_MS = 30_000
 
 // $1 = recorded_at, $2..$5 = one array per column

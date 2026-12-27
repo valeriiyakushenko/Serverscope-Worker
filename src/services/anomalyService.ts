@@ -33,7 +33,7 @@ export const POINTS_SQL = `
 const TWO_GAMES_SQL = `SELECT DISTINCT server_id AS id FROM online_hourly WHERE samples > 4 AND hour >= $1 AND hour < $2`
 
 // $1 = appid, $2 = first hour, $3 = end (exclusive). samples = collections of the game that hour (0-4)
-export const GAME_SQL = `SELECT hour, players_sum::float8 AS players, samples FROM game_hourly WHERE appid = $1 AND hour >= $2 AND hour < $3`
+const GAME_SQL = `SELECT hour, players_sum::float8 AS players, samples FROM game_hourly WHERE appid = $1 AND hour >= $2 AND hour < $3`
 
 // $1 = appid, $2 = first hour, $3 = end, $4 = start of the checked day, $5 = players_sum a server needs over the 7 days
 // before it (mean online ≥ 1). One row per server with its hours as arrays: 12 000 CS2 servers × 360 hours
