@@ -1,3 +1,4 @@
+import type { Socket } from 'node:net'
 import type { EntityManager } from 'typeorm'
 
 import { AppDataSource } from '../config/database'
@@ -6,9 +7,11 @@ import { logger } from '../logger'
 import { AddressCount, StoredMark, isMarked, markDays, markSlot } from './farms'
 import { DAY_MS, HOUR_MS, startOfDay } from './storagePartitions'
 
-// Keeps the marks of farm addresses. Nothing here may break or hold up a collection: each step is one transaction with
-// a limit on every statement, it logs its own failure and returns.
+// Keeps the marks of farm addresses. Nothing here may break or hold up a collection: each step is made of transactions
+// with a limit on every statement and on the whole step, it logs its own failure and returns.
 const STATEMENT_TIMEOUT_MS = 5_000
+const STEP_LIMIT_MS = 60_000 // a connection that died without an answer never ends a statement by itself
+const CLEAR_LIMIT_MS = 10_000
 const PENDING_MAX = 96 // collections of one game, a day
 
 interface Collection { limits: FarmLimits; counts: Map<string, AddressCount>; slot: Date }
@@ -25,8 +28,12 @@ let daysOpen = false // a finished day could not be checked: its marks are missi
 
 // The retries of the rollup can meet the next collection: two steps at once would save one collection twice
 let lastStep: Promise<unknown> = Promise.resolve()
+let deadline = 0 // of the step that runs now
 function inTurn<T>(step: () => Promise<T>): Promise<T> {
-  const run = lastStep.then(step)
+  const run = lastStep.then(() => {
+    deadline = Date.now() + STEP_LIMIT_MS
+    return step()
+  })
   lastStep = run.catch(() => undefined)
   return run
 }
@@ -34,16 +41,35 @@ function inTurn<T>(step: () => Promise<T>): Promise<T> {
 // False while marks that belong to finished hours are not saved. The hourly rollup waits: it would count farms as players
 export const farmsSaved = (): boolean => !daysOpen && [...pending.values()].every((queue) => queue.length === 0)
 
-async function guarded(what: string, step: (db: EntityManager) => Promise<void>): Promise<boolean> {
+// At the limit the connection is closed, not left behind: its statement fails, so the step has really ended here. The
+// server may still finish a COMMIT it had already received; every step is therefore safe to repeat
+async function guarded(what: string, step: (db: EntityManager) => Promise<void>, limitMs = deadline - Date.now()): Promise<boolean> {
+  if (limitMs <= 0) {
+    logger.error(`Farms: ${what} put off, the step is out of time`)
+    return false
+  }
+  const runner = AppDataSource.createQueryRunner()
+  let connection: { connection: { stream: Socket } } | undefined
+  let late = false
+  const timer = setTimeout(() => {
+    late = true
+    connection?.connection.stream.destroy()
+  }, limitMs)
   try {
-    await AppDataSource.transaction(async (db) => {
-      await db.query(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`)
+    connection = await runner.connect() // has its own limit, connectTimeoutMS
+    if (late) throw new Error('no connection')
+    await runner.manager.transaction(async (db) => {
+      // the second one: when the connection is lost, the server drops the transaction and its locks after the same time
+      await db.query(`SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}; SET LOCAL idle_in_transaction_session_timeout = ${STEP_LIMIT_MS}`)
       await step(db)
     })
     return true
   } catch (err: unknown) {
-    logger.error(`Farms: ${what} failed: ${err instanceof Error ? err.message : String(err)}`)
+    logger.error(`Farms: ${what} failed${late ? ', no answer in time' : ''}: ${err instanceof Error ? err.message : String(err)}`)
     return false
+  } finally {
+    clearTimeout(timer)
+    await runner.release()
   }
 }
 
@@ -84,6 +110,7 @@ async function closeDays(slot: Date): Promise<void> {
   // a collection of yesterday that is still not saved belongs to the day that is closed now
   let saved = true
   for (const appid of pending.keys()) saved = saved && await savePending(appid)
+  const today = startOfDay(slot).getTime()
   const closed = new Map<number, Map<string, StoredMark>>()
   const ok = saved && await guarded('closing the days', async (db) => {
     const [rows] = await db.query<[Array<{ appid: number; ip: string; day: number; slots: number; servers: number; players: number }>, number]>(
@@ -91,9 +118,10 @@ async function closeDays(slot: Date): Promise<void> {
        RETURNING appid, ip, (extract(epoch FROM day) * 1000)::float8 AS day, slots, servers_sum AS servers, players_sum::float8 AS players`,
       [startOfDay(slot).toISOString().slice(0, 10)],
     )
-    if (rows.length === 0) return
-    const firstEnd = rows.reduce((min, r) => Math.min(min, r.day), Infinity) + DAY_MS
-    for (const appid of new Set(rows.map((r) => r.appid))) {
+    // once a day the known marks are read again even without rows: an attempt that seemed to fail may have closed the day
+    const known = closedDay === today ? [] : [...remembered.keys()]
+    const firstEnd = rows.reduce((min, r) => Math.min(min, r.day + DAY_MS), today)
+    for (const appid of new Set([...known, ...rows.map((r) => r.appid)])) {
       const days = rows.filter((r) => r.appid === appid)
       const marks = await readMarks(db, appid, firstEnd)
       const changed = markDays(days, marks)
@@ -103,10 +131,10 @@ async function closeDays(slot: Date): Promise<void> {
     }
   })
   if (ok) {
-    closedDay = startOfDay(slot).getTime()
+    closedDay = today
     for (const [appid, marks] of closed) remembered.set(appid, marks)
   }
-  daysOpen = closedDay !== startOfDay(slot).getTime() // a failure later in the day leaves nothing open
+  daysOpen = closedDay !== today // a failure later in the day leaves nothing open
 }
 
 // One collection: adds it to the day of each address, saves the marks that fired and the totals of the marked addresses
@@ -114,7 +142,15 @@ async function saveCollection(appid: number, { limits, counts, slot }: Collectio
   let marks = new Map<string, StoredMark>()
   const ok = await guarded(`recording appid ${appid}`, async (db) => {
     const addresses = [...counts.values()]
-    await db.query(
+    // the slot is noted in the same transaction: a collection whose COMMIT got no answer is repeated, but added once.
+    // The row also makes the repeat wait for the first attempt if the server still has it open
+    const added = await db.query<unknown[]>(
+      `INSERT INTO storage_state AS s (name, done_until) VALUES ($1, $2)
+       ON CONFLICT (name) DO UPDATE SET done_until = EXCLUDED.done_until WHERE s.done_until < EXCLUDED.done_until
+       RETURNING 1`,
+      [`farms_${appid}`, slot],
+    )
+    if (added.length > 0) await db.query(
       `INSERT INTO farm_days AS d (appid, ip, day, slots, servers_sum, players_sum)
        SELECT $1, ip, $2::date, 1, servers, players FROM unnest($3::text[], $4::int[], $5::int[]) AS a (ip, servers, players)
        ON CONFLICT (appid, ip, day) DO UPDATE SET
@@ -153,17 +189,20 @@ async function record(appid: number, limits: FarmLimits, counts: Map<string, Add
   const queue = pending.get(appid) ?? []
   pending.set(appid, queue)
   queue.push({ limits, counts, slot })
-  if (queue.length > PENDING_MAX) queue.shift()
+  if (queue.length > PENDING_MAX) {
+    logger.error(`[appid:${appid}] Farms: ${PENDING_MAX} collections wait, the one of ${queue.shift()!.slot.toISOString()} is dropped: its day and marks are incomplete`)
+  }
 
   const t = slot.getTime()
   const ok = await savePending(appid)
   const marks = remembered.get(appid) ?? new Map<string, StoredMark>()
   if (!ok) {
-    markSlot(counts, limits, marks, t) // extends the known marks, so the next collections see it too
+    // extends the known marks by every collection that waits, in their order, so the next collections see them too
+    for (const c of queue) markSlot(c.counts, c.limits, marks, c.slot.getTime())
     // the totals of an earlier collection must not pass for this one
     await guarded(`clearing appid ${appid}`, async (db) => {
       await db.query('UPDATE games SET farm_servers = NULL, farm_players = NULL WHERE appid = $1', [appid])
-    })
+    }, CLEAR_LIMIT_MS)
   }
   return {
     marked: new Set([...marks.values()].filter((m) => isMarked(m, t)).map((m) => m.ip)),
@@ -175,10 +214,10 @@ async function record(appid: number, limits: FarmLimits, counts: Map<string, Add
 let startSaved = false
 export async function saveExclusionStart(slot: Date): Promise<void> {
   if (startSaved) return
-  startSaved = await guarded('saving the start', async (db) => {
+  startSaved = await inTurn(() => guarded('saving the start', async (db) => {
     await db.query(
       `INSERT INTO storage_state (name, done_until) VALUES ('farms_excluded', $1) ON CONFLICT (name) DO NOTHING`,
       [new Date(Math.ceil(slot.getTime() / HOUR_MS) * HOUR_MS)],
     )
-  })
+  }))
 }

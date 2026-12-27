@@ -2,7 +2,9 @@ import 'reflect-metadata'
 import { TestContext, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { AddressInfo, createServer } from 'node:net'
 import { join } from 'node:path'
+import { Pool } from 'pg'
 
 import { AppDataSource } from '../config/database'
 import { FarmLimits, TRACKED_GAMES } from '../config/games'
@@ -18,18 +20,27 @@ const limitsOf = (appid: number): FarmLimits => TRACKED_GAMES.find((g) => g.appi
 interface DayRow { appid: number; ip: string; day: number; slots: number; servers: number; players: number }
 type MarkRow = Omit<StoredMark, 'start' | 'until'> & { appid: number; started_at: Date; until: Date }
 
-// The two tables in memory with the statements of the service; a transaction that throws leaves them as they were
+// The two tables in memory with the statements of the service; a transaction that throws leaves them as they were.
+// hangOn: the statement gets no answer until the connection is closed; a COMMIT that hangs has been carried out
 function fakeTables(t: TestContext): {
   days: () => DayRow[]; marks: () => MarkRow[]; games: Map<number, unknown[]>; failOn: (part: string | null) => void
+  hangOn: (part: string | null) => void
 } {
   let days = new Map<string, DayRow>()
   let marks = new Map<string, MarkRow>()
   const games = new Map<number, unknown[]>()
+  const saved = new Map<string, Date>()
   let failing: string | null = null
+  let hanging: string | null = null
 
   const query = async (sql: string, p: any[] = []): Promise<unknown> => {
     if (failing !== null && sql.includes(failing)) throw new Error('no table')
     if (sql.startsWith('SET LOCAL')) return []
+    if (sql.startsWith('INSERT INTO storage_state')) {
+      if (saved.has(p[0]) && saved.get(p[0])! >= p[1]) return []
+      saved.set(p[0], p[1])
+      return [{}]
+    }
     if (sql.startsWith('DELETE FROM farm_days')) {
       const gone = [...days].filter(([, r]) => r.day < Date.parse(p[0]))
       for (const [key] of gone) days.delete(key)
@@ -57,18 +68,37 @@ function fakeTables(t: TestContext): {
     if (sql.startsWith('UPDATE games SET farm_servers = NULL')) return games.set(p[0], [null, null])
     throw new Error(`unexpected query: ${sql}`)
   }
-  t.mock.method(AppDataSource, 'transaction', async (run: (db: unknown) => Promise<void>) => {
-    const before = [new Map(days), new Map(marks)] as const
-    const statements: string[] = []
-    try {
-      await run({ query: (sql: string, p?: any[]) => { statements.push(sql); return query(sql, p) } })
-      assert.match(statements[0], /^SET LOCAL statement_timeout = \d+$/) // a locked table must not hang the collection
-    } catch (err) {
-      ;[days, marks] = before
-      throw err
+  t.mock.method(AppDataSource, 'createQueryRunner', () => {
+    let close = (): void => {}
+    const hang = (): Promise<never> => new Promise((_, reject) => { close = () => reject(new Error('Connection terminated')) })
+    const transaction = async (run: (db: unknown) => Promise<void>): Promise<void> => {
+      const before = [new Map(days), new Map(marks), new Map(saved)] as const
+      const statements: string[] = []
+      try {
+        await run({
+          query: (sql: string, p?: any[]) => {
+            statements.push(sql)
+            return hanging !== null && sql.includes(hanging) ? hang() : query(sql, p)
+          },
+        })
+        assert.match(statements[0], /^SET LOCAL statement_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/) // a locked table must not hang the collection
+      } catch (err) {
+        ;[days, marks] = before
+        saved.clear()
+        for (const [name, slot] of before[2]) saved.set(name, slot)
+        throw err
+      }
+      if (hanging === 'COMMIT') await hang()
     }
+    return { connect: async () => ({ connection: { stream: { destroy: () => close() } } }), manager: { transaction }, release: async () => {} }
   })
-  return { days: () => [...days.values()], marks: () => [...marks.values()], games, failOn: (part) => { failing = part } }
+  return { days: () => [...days.values()], marks: () => [...marks.values()], games, failOn: (part) => { failing = part }, hangOn: (part) => { hanging = part } }
+}
+
+// The limits of a step pass at once
+function shortLimits(t: TestContext): void {
+  const real = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (f: () => void, ms: number) => real(f, ms > 5_000 ? 30 : ms))
 }
 
 const T = Date.UTC(2026, 11, 1)
@@ -193,6 +223,40 @@ test('a retry that meets the next collection does not save a collection twice', 
   assert.deepEqual(db.days().map((d) => d.slots), [2])
 })
 
+test('several collections wait and only the first can be saved: a farm seen in the second stays out of the third', async (t) => {
+  const db = fakeTables(t)
+  await closeFarmDays(at(0))
+  await recordFarms(730, limitsOf(730), answer(['192.0.2.8', 1, 5, 5]), at(0))
+  db.failOn('INTO farm_days')
+  await recordFarms(730, limitsOf(730), answer(['192.0.2.8', 1, 5, 5]), at(HOUR_MS / 4))
+  await recordFarms(730, limitsOf(730), answer(['192.0.2.5', 1, 70, 70]), at(HOUR_MS / 2))
+  db.failOn('INSERT INTO farm_marks') // now a collection without a new mark can be saved
+  const farms = await recordFarms(730, limitsOf(730), answer(['192.0.2.5', 1, 5, 5]), at(3 * HOUR_MS / 4))
+  assert.deepEqual(db.days().map((d) => [d.ip, d.slots]), [['192.0.2.8', 2]])
+  assert.deepEqual(farms, { marked: new Set(['192.0.2.5']), complete: true })
+  db.failOn(null)
+  await closeFarmDays(at(HOUR_MS))
+  assert.deepEqual(spans(db.marks()), [['192.0.2.5', HOUR_MS / 2, HOUR_MS / 2 + FARM.keepMs, 'max']])
+})
+
+for (const part of ['INTO farm_days', 'COMMIT']) {
+  test(`no answer to ${part}: the step ends, the next collection goes on and nothing is added twice`, async (t) => {
+    const db = fakeTables(t)
+    shortLimits(t)
+    await closeFarmDays(at(0))
+    db.hangOn(part)
+    const farms = await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 1, 70, 70]), at(0))
+    assert.ok(farms.marked.has('192.0.2.1'))
+    assert.equal(farmsSaved(), false)
+    db.hangOn(null)
+    await closeFarmDays(at(HOUR_MS / 4))
+    await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 1, 5, 5]), at(HOUR_MS / 4))
+    assert.equal(farmsSaved(), true)
+    assert.deepEqual(db.days().map((d) => [d.slots, d.players]), [[2, 75]])
+    assert.deepEqual(spans(db.marks()), [['192.0.2.1', 0, FARM.keepMs, 'max']])
+  })
+}
+
 test('a day that cannot be closed: no totals and no rollup until its marks are known', async (t) => {
   const db = fakeTables(t)
   await farmDay(0)
@@ -211,4 +275,66 @@ test('a day that cannot be closed: no totals and no rollup until its marks are k
   assert.ok(read.mock.calls.some((c) => String(c.arguments[0]).includes('INSERT INTO online_raw')))
   assert.equal(farmsSaved(), true)
   assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS + HOUR_MS / 4)), { marked: new Set(['192.0.2.1']), complete: true })
+})
+
+test('a day closed by a COMMIT without an answer: its marks are read again', async (t) => {
+  const db = fakeTables(t)
+  shortLimits(t)
+  await farmDay(1, '192.0.2.3')
+  db.hangOn('COMMIT')
+  await closeFarmDays(at(2 * DAY_MS))
+  assert.equal(farmsSaved(), false)
+  db.hangOn(null)
+  await closeFarmDays(at(2 * DAY_MS))
+  assert.equal(farmsSaved(), true)
+  db.failOn('farm_')
+  assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.3', 20, 240, 24]), at(2 * DAY_MS)), { marked: new Set(['192.0.2.3']), complete: true })
+})
+
+test('a real connection that stops answering is closed, and the next step takes a new one', async (t) => {
+  // a server with just enough of the protocol: every statement succeeds without rows, but the first connection is silent
+  let opened = 0
+  let silentClosed = (): void => {}
+  const closedByUs = new Promise<void>((resolve) => { silentClosed = resolve })
+  const message = (type: string, body = ''): string => {
+    const size = Buffer.alloc(4)
+    size.writeInt32BE(body.length + 4)
+    return type + size.toString('latin1') + body
+  }
+  const ready = message('Z', 'I')
+  const server = createServer((socket) => {
+    const silent = ++opened === 1
+    let started = false
+    socket.on('error', () => {})
+    socket.on('close', () => { if (silent) silentClosed() })
+    socket.on('data', (data) => {
+      if (!started) {
+        started = true
+        socket.write(Buffer.from(message('R', '\0\0\0\0') + ready, 'latin1'))
+        return
+      }
+      if (silent) return
+      const text = data.toString('latin1')
+      const tag = text.includes('DELETE') ? 'DELETE 0' : 'SELECT 0'
+      if (text.startsWith('Q')) socket.write(Buffer.from(message('C', 'SET\0') + ready, 'latin1'))
+      else if (text.startsWith('P')) socket.write(Buffer.from(message('1') + message('2') + message('n') + message('C', `${tag}\0`) + ready, 'latin1'))
+    })
+  })
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve) })
+  const pool = new Pool({ host: '127.0.0.1', port: (server.address() as AddressInfo).port, user: 'test', password: '', database: 'test' })
+  Object.assign(AppDataSource.driver, { master: pool })
+  pool.on('error', () => {})
+  shortLimits(t)
+  try {
+    await closeFarmDays(at(40 * DAY_MS))
+    assert.equal(farmsSaved(), false)
+    await closedByUs
+    assert.deepEqual([opened, pool.totalCount], [1, 0])
+    await closeFarmDays(at(40 * DAY_MS))
+    assert.equal(farmsSaved(), true)
+    assert.deepEqual([opened, pool.idleCount], [2, 1]) // given back
+  } finally {
+    await pool.end()
+    server.close()
+  }
 })

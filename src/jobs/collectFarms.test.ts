@@ -14,6 +14,13 @@ import { runCollectJob } from './collectServers'
 const at = (ms: number): Date => new Date(Date.UTC(2026, 11, 1) + ms)
 enableStorage()
 
+// Steps of the farms use their own connection, everything else a transaction of the data source
+function mockTransactions(t: TestContext, query: (sql: string, p: any[]) => Promise<unknown>): void {
+  const transaction = async (run: (db: unknown) => Promise<void>): Promise<void> => run({ query })
+  t.mock.method(AppDataSource, 'transaction', transaction)
+  t.mock.method(AppDataSource, 'createQueryRunner', () => ({ connect: async () => undefined, manager: { transaction }, release: async () => {} }))
+}
+
 // The whole job with Steam and the database replaced
 interface Collected { log: string[]; farms: any[][]; saved: string[]; games: Map<number, number[]>; regions: any[][]; maps: any[][]; starts: Date[] }
 async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number } = {}): Promise<Collected> {
@@ -42,17 +49,16 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
     if (sql.startsWith('UPDATE servers')) return [[], 0]
     return []
   })
-  t.mock.method(AppDataSource, 'transaction', async (run: (db: unknown) => Promise<void>) => run({
-    query: async (sql: string, p: any[]) => {
-      if (sql.includes('INTO map_hourly')) got.maps.push(p)
-      if (sql.includes('INTO region_hourly')) got.regions.push(p)
-      if (sql.startsWith('INSERT INTO storage_state')) got.starts.push(p[0])
-      if (over.failing && /farm_/.test(sql)) throw new Error('no table')
-      if (sql.startsWith('DELETE FROM farm_days')) { got.log.push('close days'); return [[], 0] }
-      if (sql.startsWith('INSERT INTO farm_days')) { got.log.push(`farms ${p[0]}`); got.farms.push(p) }
-      return []
-    },
-  }))
+  mockTransactions(t, async (sql, p) => {
+    if (sql.includes('INTO map_hourly')) got.maps.push(p)
+    if (sql.includes('INTO region_hourly')) got.regions.push(p)
+    if (sql.includes(`'farms_excluded'`)) got.starts.push(p[0])
+    if (sql.startsWith('INSERT INTO storage_state AS s')) return [{}]
+    if (over.failing && /farm_/.test(sql)) throw new Error('no table')
+    if (sql.startsWith('DELETE FROM farm_days')) { got.log.push('close days'); return [[], 0] }
+    if (sql.startsWith('INSERT INTO farm_days')) { got.log.push(`farms ${p[0]}`); got.farms.push(p) }
+    return []
+  })
   await runCollectJob()
   return got
 }
@@ -69,12 +75,10 @@ test('failing farm tables: every point is saved except those of farms that are n
 
   // the tables answer again: the collections that waited are saved before the next one
   const waited: number[] = []
-  t.mock.method(AppDataSource, 'transaction', async (run: (db: unknown) => Promise<void>) => run({
-    query: async (sql: string, p: any[]) => {
-      if (sql.startsWith('INSERT INTO farm_days')) waited.push(p[0])
-      return sql.startsWith('DELETE') ? [[], 0] : []
-    },
-  }))
+  mockTransactions(t, async (sql, p) => {
+    if (sql.startsWith('INSERT INTO farm_days')) waited.push(p[0])
+    return sql.startsWith('DELETE') ? [[], 0] : sql.startsWith('INSERT INTO storage_state AS s') ? [{}] : []
+  })
   await closeFarmDays(at(HOUR_MS / 2))
   assert.deepEqual(waited, [240, 730])
 })
