@@ -12,7 +12,7 @@ const BACKFILL_DAYS = 7 // the window of active flags: a first run (or a long st
 const HISTORY_HOURS = 24 * SPIKE.days + SPIKE.madHours + SPIKE.gameEventHours - 1
 const CHUNK_SIZE = 500
 
-interface FlagRow {
+export interface FlagRow {
   type: 'server' | 'game'
   id: number
   rule: Rule
@@ -33,7 +33,7 @@ export const POINTS_SQL = `
 const TWO_GAMES_SQL = `SELECT DISTINCT server_id AS id FROM online_hourly WHERE samples > 4 AND hour >= $1 AND hour < $2`
 
 // $1 = appid, $2 = first hour, $3 = end (exclusive). samples = collections of the game that hour (0-4)
-const GAME_SQL = `SELECT hour, players_sum::float8 AS players, samples FROM game_hourly WHERE appid = $1 AND hour >= $2 AND hour < $3`
+export const GAME_SQL = `SELECT hour, players_sum::float8 AS players, samples FROM game_hourly WHERE appid = $1 AND hour >= $2 AND hour < $3`
 
 // $1 = appid, $2 = first hour, $3 = end, $4 = start of the checked day, $5 = players_sum a server needs over the 7 days
 // before it (mean online ≥ 1). One row per server with its hours as arrays: 12 000 CS2 servers × 360 hours
@@ -46,6 +46,7 @@ const SERIES_SQL = `
     GROUP BY 1 HAVING SUM(w.players_sum) >= $5)
   GROUP BY 1`
 
+const historyStart = (dayStart: Date): number => Math.max(SERIES_START, dayStart.getTime() - HISTORY_HOURS * HOUR_MS)
 const hourText = (t: number): string => `${new Date(t).toISOString().slice(0, 13).replace('T', ' ')}:00 UTC`
 const round = (x: number): number => Math.round(x * 100) / 100
 
@@ -60,21 +61,38 @@ function hourRow(type: 'server' | 'game', id: number, rule: Rule, hits: Array<Om
   }
 }
 
-async function flagGame(appid: number, dayStart: Date, points: Map<number, { appid: number; groups: PointGroup[] }>, skip: Set<number>): Promise<FlagRow[]> {
-  const dayEnd = new Date(dayStart.getTime() + DAY_MS)
-  const from = Math.max(SERIES_START, dayStart.getTime() - HISTORY_HOURS * HOUR_MS)
-  const n = (dayEnd.getTime() - from) / HOUR_MS
+export interface GameHour { hour: Date; players: number; samples: number }
+
+// The game's own series up to the end of the checked day: its z, and the hours of the day where the game itself is off
+export function gameSeries(appid: number, dayStart: Date, rows: GameHour[]): {
+  from: number; n: number; day0: number; collected: number[]; z: number[]; flag: FlagRow | null
+} {
+  const from = historyStart(dayStart)
+  const n = (dayStart.getTime() + DAY_MS - from) / HOUR_MS
   const day0 = n - 24 // index of the first hour of the checked day
-  const day = dayStart.toISOString().slice(0, 10)
 
   // collections per hour; 0 = Worker did not collect: no data, not 0 players
   const collected = new Array<number>(n).fill(0)
   const game = new Array<number>(n).fill(NaN)
-  for (const r of await AppDataSource.query<Array<{ hour: Date; players: number; samples: number }>>(GAME_SQL, [appid, new Date(from), dayEnd])) {
+  for (const r of rows) {
     const i = (r.hour.getTime() - from) / HOUR_MS
+    if (i < 0 || i >= n) continue
     collected[i] = r.samples
     game[i] = r.players / r.samples
   }
+  const g = robustZ(game, day0 - SPIKE.gameEventHours + 1)
+  const hits = []
+  for (let h = day0; h < n; h++) {
+    if (Math.abs(g.z[h]) >= SPIKE.gameAnomalyZ) hits.push({ hour: h, y: game[h], E: g.E[h], sigma: g.sigma[h], z: g.z[h] })
+  }
+  return { from, n, day0, collected, z: g.z, flag: hits.length > 0 ? hourRow('game', appid, 'game_anomaly', hits, from, 'Game online') : null }
+}
+
+async function flagGame(appid: number, dayStart: Date, points: Map<number, { appid: number; groups: PointGroup[] }>, skip: Set<number>): Promise<FlagRow[]> {
+  const dayEnd = new Date(dayStart.getTime() + DAY_MS)
+  const day = dayStart.toISOString().slice(0, 10)
+  const hours = await AppDataSource.query<GameHour[]>(GAME_SQL, [appid, new Date(historyStart(dayStart)), dayEnd])
+  const { from, n, day0, collected, z, flag } = gameSeries(appid, dayStart, hours)
   const collectedDay = collected.slice(day0).reduce((a, b) => a + b, 0)
   if (collectedDay === 0) return []
   const rows: FlagRow[] = []
@@ -100,14 +118,9 @@ async function flagGame(appid: number, dayStart: Date, points: Map<number, { app
     })
   }
 
-  // rule d: the game's own z first, for game anomalies and to tell a game-wide event from a server's spike
-  const g = robustZ(game, day0 - SPIKE.gameEventHours + 1)
-  const event = gameEvents(g.z)
-  const gameHits = []
-  for (let h = day0; h < n; h++) {
-    if (Math.abs(g.z[h]) >= SPIKE.gameAnomalyZ) gameHits.push({ hour: h, y: game[h], E: g.E[h], sigma: g.sigma[h], z: g.z[h] })
-  }
-  if (gameHits.length > 0) rows.push(hourRow('game', appid, 'game_anomaly', gameHits, from, 'Game online'))
+  // rule d: the game's own z tells a game-wide event from a server's spike
+  if (flag) rows.push(flag)
+  const event = gameEvents(z)
 
   const weekSlots = collected.slice(Math.max(0, day0 - 24 * SPIKE.days), day0).reduce((a, b) => a + b, 0)
   const series = await AppDataSource.query<Array<{ id: number; hours: number[]; sums: number[] }>>(
