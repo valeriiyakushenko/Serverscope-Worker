@@ -1,6 +1,8 @@
 import { fetchSteamServers, STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
 import { processServers } from '../services/serverService'
 import { ensurePartitions } from '../services/storageService'
+import { countAddresses } from '../services/farms'
+import { closeFarmDays, recordFarms } from '../services/farmService'
 import { TRACKED_GAMES, GameConfig } from '../config/games'
 import { AppDataSource } from '../config/database'
 import { logger } from '../logger'
@@ -145,16 +147,18 @@ export function dropFarms(servers: SteamServer[], label: string): SteamServer[] 
 }
 
 export async function fetchGameServers(game: GameConfig): Promise<{ servers: SteamServer[]; complete: boolean }> {
-  const fetched = game.splitOnLimit ? await fetchBySplitting(game) : await fetchOnce(game)
-  return game.dropFarms ? { ...fetched, servers: dropFarms(fetched.servers, game.name) } : fetched
+  return game.splitOnLimit ? fetchBySplitting(game) : fetchOnce(game)
 }
 
-async function collectGame(game: GameConfig): Promise<void> {
+async function collectGame(game: GameConfig, slotStart: Date): Promise<void> {
   logger.info(`Processing game: ${game.name} (appid: ${game.appid})`)
 
   const { servers, complete } = await fetchGameServers(game)
 
-  await processServers(servers, game.appid, complete)
+  await processServers(game.dropFarms ? dropFarms(servers, game.name) : servers, game.appid, complete)
+
+  // from the whole answer; after the points of this game are saved, so that nothing here can delay or lose them
+  if (game.farmLimits) await recordFarms(game.appid, game.farmLimits, countAddresses(servers), slotStart)
 }
 
 export async function runCollectJob(): Promise<void> {
@@ -173,11 +177,12 @@ export async function runCollectJob(): Promise<void> {
 
   logger.info(`--- Starting server collection job (${TRACKED_GAMES.length} game(s)) ---`)
   await ensurePartitions(new Date(startMs))
+  await closeFarmDays(slotStart)
 
   for (let i = 0; i < TRACKED_GAMES.length; i++) {
     const game = TRACKED_GAMES[i]
     try {
-      await collectGame(game)
+      await collectGame(game, slotStart)
     } catch (err: unknown) {
       logger.error(`Collect failed for ${game.name} (appid: ${game.appid}): ${err instanceof Error ? err.message : String(err)}`)
     }

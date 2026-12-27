@@ -1,3 +1,9 @@
+// Limits of the farm rule that depend on the game; the common ones are in services/farms.ts
+export interface FarmLimits {
+  maxPlayers: number // no server of the game can hold more
+  manyServers: number // so many servers on one IP make it a farm at once
+}
+
 export interface GameConfig {
   appid: number
   name: string
@@ -7,6 +13,8 @@ export interface GameConfig {
   splitOnLimit?: boolean
   // drop fake-server farms (one IP with many copies of a few names) before saving
   dropFarms?: boolean
+  // the game has farms: addresses whose servers report invented players
+  farmLimits?: FarmLimits
   // false switches off the list of fast growing servers of this game
   fastGrowing?: boolean
 }
@@ -24,7 +32,7 @@ export const TRACKED_GAMES: GameConfig[] = [
   { appid: 1604030, name: 'V Rising' },
   { appid: 346110, name: 'ARK: Survival Evolved' },
   { appid: 4000, name: 'Garry\'s Mod' },
-  { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true },
+  { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true, farmLimits: { maxPlayers: 65, manyServers: 20 } },
   { appid: 440, name: 'Team Fortress 2' },
-  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', fastGrowing: false },
+  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', farmLimits: { maxPlayers: 65, manyServers: 100 }, fastGrowing: false },
 ]

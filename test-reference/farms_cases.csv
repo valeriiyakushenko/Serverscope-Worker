@@ -1,0 +1,34 @@
+appid,ip,case
+240,192.0.2.30,one address in two games: CS:Source is not
+240,192.0.2.5,20 servers in CS:Source
+240,192.0.2.6,19 servers in CS:Source are not enough
+240,198.51.100.5,collections of two days: honest CS:Source host
+730,192.0.2.1,65 players on a server are not enough
+730,192.0.2.10,5 servers with 30 players each
+730,192.0.2.11,4 full servers: too few
+730,192.0.2.12,a new trigger moves the end of the mark
+730,192.0.2.13,nothing is marked backwards
+730,192.0.2.14,a short answer of Steam: 8 of 120 servers and the mark stays
+730,192.0.2.2,66 players: marked at once for exactly 7 days
+730,192.0.2.21,day: 48 collections of 20 servers with 12 players each: marked from midnight for 7 days
+730,192.0.2.22,day: 47 collections are not enough
+730,192.0.2.23,day: 11.99 players each are not enough
+730,192.0.2.24,day: 19.98 servers are not enough
+730,192.0.2.25,day: 1.2 players each
+730,192.0.2.26,day: 1.25 players each are not enough
+730,192.0.2.27,one player on each server at night and 10 by day: an honest network
+730,192.0.2.28,day with 60 missed collections: 36 left and no decision
+730,192.0.2.29,48 collections fall on two days: no decision
+730,192.0.2.3,99 servers are not enough in CS2
+730,192.0.2.30,one address in two games: CS2 is marked
+730,192.0.2.4,100 servers in CS2
+730,192.0.2.5,20 servers are not enough in CS2
+730,192.0.2.7,20 servers with 19.95 players each: not enough
+730,192.0.2.8,20 servers with 20 players each
+730,192.0.2.9,5 servers with 29.8 players each: not enough
+730,198.51.100.1,collections of two days: farm: many servers
+730,198.51.100.2,collections of two days: honest network
+730,198.51.100.3,"collections of two days: honest network, the closest to the daily limit"
+730,198.51.100.4,collections of two days: farm: small and full
+730,198.51.100.6,collections of two days: farm: one player on each server
+730,198.51.100.7,collections of two days: honest network with many servers
