@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { AppDataSource } from '../config/database'
 import { FARM } from '../services/farms'
 import { DAY_MS, HOUR_MS } from '../services/storagePartitions'
-import { AddressHour, PastMarks, SlotRow, hourTotals, lastSlots, marksToSave, run } from './excludeFarmsFromHistory'
+import { AddressHour, PastMarks, SlotRow, fits, hourTotals, lastSlots, marksToSave, run } from './excludeFarmsFromHistory'
 
 const T = Date.UTC(2026, 11, 1)
 const LIMITS = { maxPlayers: 65, manyServers: 100 }
@@ -44,6 +44,15 @@ test('an hour is the sum of its collections, its largest collection, and only th
   const key = (r: SlotRow): string => String(Math.floor((r.slot.getTime() - T) / HOUR_MS))
   assert.deepEqual([...hourTotals(rows, key, 'players', 'servers')], [['0', { players: 175, servers: 5, max: 100 }], ['1', { players: 9, servers: 1, max: 9 }]])
   assert.deepEqual(lastSlots(rows, new Map([[`730 ${T}`, 2]])), [rows[3], rows[4]]) // the next hour has no rows by region
+})
+
+test('a stored hour fits its points with farms, without them, and without only a part of them', () => {
+  assert.ok(fits(600_000, 600_000, 24_000, false)) // rolled up by the version before
+  assert.ok(fits(24_000, 600_000, 24_000, true)) // by this one: the last hours before the end always are
+  assert.ok(fits(31_000, 600_000, 24_000, true)) // by this one, without the marks of the past
+  assert.ok(!fits(24_000, 600_000, 24_000, false))
+  assert.ok(!fits(600_000, 500_000, 24_000, true)) // points are missing
+  assert.ok(!fits(20_000, 600_000, 24_000, true))
 })
 
 test('nothing is written while a check fails, and an unknown option is refused', async (t) => {
