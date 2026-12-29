@@ -32,6 +32,8 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
   t.mock.method(axios, 'get', async (url: string) => {
     const appid = Number(/\\appid\\(\d+)/.exec(new URL(url).searchParams.get('filter')!)![1])
     got.log.push(`steam ${appid}`)
+    const left = new URL(url).searchParams.get('filter')!.split('\\gameaddr\\').slice(1).map((p) => p.split('\\')[0])
+    if (left.length > 0) got.log.push(`without ${left.join()}`)
     const server = (ip: string, port: number, players = 2, name = 'server', region = 3): object => ({ addr: `${ip}:${port}`, appid, name, players, max_players: 10, region, map: `map ${region}` })
     // 60 servers on one address (one of them twice); in the other farm game also copies of one server
     const farm = Array.from({ length: 60 }, (_, i) => server('192.0.2.1', 27015 + i, 2, `farm ${i}`, 7))
@@ -40,7 +42,7 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
       : appid === 730 ? [server('192.0.2.3', 27015, 66), server('192.0.2.4', 27015), ...copies] : [server('192.0.2.3', 27015)]
     // servers whose number of players is not a number, one of them in a copy network
     servers.push(...(over.players ?? []).map((players, i) => ({ ...server(`192.0.2.${20 + i}`, 27015, 0, i === 0 ? 'ALPHA.EXAMPLE | 1' : 'server'), players })))
-    return { data: { response: { servers } } }
+    return { data: { response: { servers: (servers as Array<{ addr: string }>).filter((s) => !left.includes(s.addr.split(':')[0])) } } }
   })
   t.mock.method(AppDataSource, 'getRepository', () => ({
     upsert: async (rows: any[]) => { got.saved.push(...rows.map((r) => `${r.appid} ${r.ip}`)) },
@@ -132,4 +134,15 @@ test('an empty list of copy networks is reported at every collection, and every 
   t.mock.timers.reset()
   await collect(t, { slot: 7 * HOUR_MS / 4 })
   assert.equal(warnings(), 2)
+})
+
+test('a game with excludeFarms does not ask for the addresses marked before', async (t) => {
+  const game = TRACKED_GAMES.find((g) => g.appid === 240)!
+  game.excludeFarms = true
+  t.after(() => { delete game.excludeFarms })
+  const { log, farms, games, saved } = await collect(t, { slot: 2 * HOUR_MS }) // the farm was marked by the tests above
+  assert.deepEqual(log.filter((l) => l.startsWith('without')), ['without 192.0.2.1'])
+  assert.deepEqual(farms[0].slice(2), [['192.0.2.2'], [1], [2]]) // no count of the farm: its mark is not made longer
+  assert.deepEqual(games.get(240), [2, 1])
+  assert.deepEqual(saved.filter((s) => s.startsWith('240')), ['240 192.0.2.2'])
 })
