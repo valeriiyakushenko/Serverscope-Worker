@@ -61,7 +61,7 @@ export function splitNode(node: SplitNode, servers: SteamServer[]): SplitNode[] 
   if (!node.byMap) {
     // peel off the most common map; the rest is split again if it still hits the limit
     const used = usedValues(node.neg, 'map')
-    const map = countsDesc(servers.map((s) => s.map)).find(([m]) => m !== '' && !m.includes('\\') && !used.has(m))?.[0]
+    const map = countsDesc(servers.map((s) => s.map ?? '')).find(([m]) => m !== '' && !m.includes('\\') && !used.has(m))?.[0]
     if (map === undefined) return null
     return [
       { ...node, byMap: true, pos: [...node.pos, `\\map\\${map}`] },
