@@ -13,8 +13,10 @@ const REGIONS = [0, 1, 2, 3, 4, 5, 6, 7]
 const MAX_SPLIT_REQUESTS = 100
 // a response cut at the limit is not always exactly 10000 rows (9999 seen), so anything close counts as cut
 const NEAR_LIMIT = 9_500
-// addresses left out of one request: with more of them the URL gets too long for Steam
+// farm addresses left out of one request. Steam refuses a URL over 8 KB, and with it the whole collection of the game: as
+// many addresses are taken as fit after the other conditions, all of it encoded
 const MAX_EXCLUDED = 280
+const MAX_FILTER_LENGTH = 7_900
 
 async function delay(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms))
@@ -95,17 +97,22 @@ async function fetchBySplitting(game: GameConfig, marked: string[]): Promise<{ s
   let requests = 0
   let complete = true
 
+  const filterOf = (node: SplitNode): string => {
+    let room = MAX_FILTER_LENGTH - encodeURIComponent((game.baseFilter ?? '') + nodeFilter(node)).length
+    const addresses = [...excluded].map((ip) => `\\gameaddr\\${ip}`).filter((c) => (room -= encodeURIComponent(c).length) >= 0)
+    return (game.baseFilter ?? '') + nodeFilter({ ...node, neg: [...node.neg, ...addresses] })
+  }
+
   // Farms are looked for in everything found so far, not in the last answer alone: the marks are made from the same rows,
-  // so an address left out here always gets its mark. False when there is nothing new to leave out
-  const excludeNewFarms = (): boolean => {
+  // so an address left out here gets its mark
+  const excludeNewFarms = (): void => {
     const { excludeFarms, farmLimits } = game
-    if (!excludeFarms || !farmLimits || excluded.size >= MAX_EXCLUDED) return false
+    if (!excludeFarms || !farmLimits || excluded.size >= MAX_EXCLUDED) return
     const farms = [...countAddresses([...found.values()])]
       .filter(([ip, a]) => !excluded.has(ip) && slotReason(a, farmLimits) !== null)
       .sort(([, a], [, b]) => b.servers - a.servers)
       .slice(0, MAX_EXCLUDED - excluded.size)
     for (const [ip] of farms) excluded.add(ip)
-    return farms.length > 0
   }
 
   const walk = async (node: SplitNode): Promise<void> => {
@@ -116,10 +123,12 @@ async function fetchBySplitting(game: GameConfig, marked: string[]): Promise<{ s
     if (requests > 0) await delay(REQUEST_DELAY_MS)
     requests++
 
-    const servers = await fetchSteamServers(game.appid, (game.baseFilter ?? '') + nodeFilter({ ...node, neg: [...node.neg, ...[...excluded].map((ip) => `\\gameaddr\\${ip}`)] }))
+    const filter = filterOf(node)
+    const servers = await fetchSteamServers(game.appid, filter)
     for (const s of servers) found.set(s.addr, s)
     if (servers.length < NEAR_LIMIT) return
-    if (excludeNewFarms()) return walk(node) // the same part again, now without them
+    excludeNewFarms()
+    if (filterOf(node) !== filter) return walk(node) // the same part again, now without them
 
     const children = splitNode(node, servers)
     if (children === null) {

@@ -177,6 +177,22 @@ test('no more than 280 addresses are left out, in one group with the conditions 
   assert.equal(complete, true)
 })
 
+test('addresses that do not fit into the URL are not left out, and a farm without room does not repeat the request', async (t) => {
+  const marked = Array.from({ length: 280 }, (_, i) => `198.${100 + (i >> 7)}.${100 + (i & 127)}.100`) // the longest form
+  const { filters, complete } = await askFor(t, [...farm('192.0.2.1', 9_000, { region: 1 }), ...live(1_600)], EXCLUDE, marked.slice(0, 275))
+  assert.equal(filters.length, 10)
+  const counts = filters.map((f) => f.split('\\gameaddr\\').length - 1)
+  assert.ok(counts.every((n) => n > 240 && n < 275), counts.join())
+  assert.ok(counts[9] < counts[0]) // the conditions of the split go first
+  filters.forEach((f, i) => {
+    const total = encodeURIComponent(`\\appid\\240${f}\\empty\\1`).length
+    assert.ok(total > 7_800 && total < 7_990, String(total))
+    assert.equal(Number(/\\nor\\(\d+)/.exec(f)![1]), counts[i] + (i === 9 ? 8 : 0))
+    assert.ok(f.includes(marked[0]))
+  })
+  assert.equal(complete, true)
+})
+
 test('a farm found in one part is left out of that part and of all the later ones', async (t) => {
   // the first answer holds 60 servers of the farm, too few; region 3 shows the rest of it
   const big = live(9_940, { region: 3 })
