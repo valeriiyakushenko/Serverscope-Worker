@@ -49,5 +49,5 @@ export const TRACKED_GAMES: GameConfig[] = [
   },
   { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true, farmLimits: { maxPlayers: 65, manyServers: 20 } },
   { appid: 440, name: 'Team Fortress 2' },
-  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', splitOnLimit: true, farmLimits: { maxPlayers: 65, manyServers: 100 }, copiesOnce: true, fastGrowing: false, forecastStart: Date.parse('2027-01-03T00:00:00Z') },
+  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', splitOnLimit: true, farmLimits: { maxPlayers: 65, manyServers: 100 }, copiesOnce: true, fastGrowing: false, forecastStart: Date.parse('2026-12-30T00:00:00Z') },
 ]
