@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import axios from 'axios'
 
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
-import type { GameConfig } from '../config/games'
+import { GameConfig, TRACKED_GAMES } from '../config/games'
 import { countAddresses, slotReason } from '../services/farms'
 import { fetchGameServers, splitNode } from './collectServers'
 
@@ -216,4 +216,24 @@ test('looking for farms stays within the 100 requests', async (t) => {
   })
   const { complete } = await fetchGameServers({ appid: 240, name: 'test', splitOnLimit: true, ...EXCLUDE })
   assert.deepEqual([get.mock.callCount(), complete], [100, false])
+})
+
+test('the full list of Counter-Strike 2 is asked for in parts, farms included', async (t) => {
+  process.env.STEAM_API_KEY = 'test'
+  t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
+  // one address holds enough servers to be a farm: its servers must come too, the site shows how many were not counted
+  const farm = servers(200, (i) => ({ addr: `192.0.2.1:${27_000 + i}` }))
+  const all = [...farm, ...servers(11_800, (i) => ({ map: i % 2 === 0 ? 'de_dust2' : 'de_mirage' }))]
+  const get = t.mock.method(axios, 'get', fakeSteam(all))
+  const { servers: found, complete } = await fetchGameServers(TRACKED_GAMES.find((g) => g.appid === 730)!, ['192.0.2.1'])
+
+  const base = '\\appid\\730\\nor\\1\\gametype\\hidden'
+  const filters = get.mock.calls.map((c) => new URL(String(c.arguments[0])).searchParams.get('filter')!)
+  assert.deepEqual(filters, [
+    '', '\\region\\0', '\\region\\1', '\\region\\2', '\\region\\3', '\\region\\3\\map\\de_dust2', '\\region\\3\\nor\\1\\map\\de_dust2',
+    '\\region\\4', '\\region\\5', '\\region\\6', '\\region\\7',
+    `\\nor\\8${[0, 1, 2, 3, 4, 5, 6, 7].map((r) => `\\region\\${r}`).join('')}`,
+  ].map((part) => `${base}${part}\\empty\\1`))
+  assert.equal(complete, true)
+  assert.equal(found.length, all.length)
 })
