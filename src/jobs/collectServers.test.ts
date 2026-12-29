@@ -60,6 +60,16 @@ test('a region over the limit is split by its most common map, then by the tag c
   assertCoveredOnce(byTag, oneMap)
 })
 
+test('servers without a map do not break the split', () => {
+  const region: Node = { ...root, pos: ['\\region\\3'], byRegion: true }
+  const all = servers(100, (i) => ({ map: i < 80 ? undefined : 'de_dust2' }))
+  const byMap = splitNode(region, all)!
+  assert.deepEqual(byMap[0].pos, ['\\region\\3', '\\map\\de_dust2'])
+  assertCoveredOnce(byMap, all)
+  // none of the rest has a map: nothing is left to split by
+  assert.equal(splitNode(byMap[1], all.filter((s) => matches(byMap[1], s))), null)
+})
+
 test('a tag that changes from minute to minute is not used for a split', () => {
   const node: Node = { ...root, byRegion: true, byMap: true }
   const half = (i: number): string => (i % 2 === 0 ? '09:19' : '21:40')

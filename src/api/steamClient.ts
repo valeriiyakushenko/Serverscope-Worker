@@ -15,7 +15,7 @@ export interface SteamServer {
   players: number
   max_players: number
   bots: number
-  map: string
+  map?: string // some answers come without it
   secure: boolean
   dedicated: boolean
   os: string
