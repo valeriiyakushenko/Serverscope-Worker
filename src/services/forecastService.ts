@@ -95,10 +95,14 @@ export async function runForecastJob(): Promise<void> {
     logger.warn(`Forecasts skipped: hours are rolled up only to ${state?.done_until.toISOString() ?? 'nothing'}`)
     return
   }
-  const from = new Date(Math.max(SERIES_START, to.getTime() - WINDOW_HOURS * HOUR_MS))
 
   let saved = 0
-  for (const { appid } of TRACKED_GAMES) {
+  for (const { appid, forecastStart = SERIES_START } of TRACKED_GAMES) {
+    const from = new Date(Math.max(forecastStart, to.getTime() - WINDOW_HOURS * HOUR_MS))
+    if (from.getTime() >= to.getTime()) {
+      logger.info(`[appid:${appid}] Forecasts skipped: the series starts at ${from.toISOString()}, no hours yet`)
+      continue
+    }
     try {
       saved += await forecastGame(appid, from, to)
     } catch (err) {

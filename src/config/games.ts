@@ -22,6 +22,9 @@ export interface GameConfig {
   copiesOnce?: boolean
   // false switches off the list of fast growing servers of this game
   fastGrowing?: boolean
+  // forecasts of the game and its servers use only the hours from this one on: before it the totals were counted in another
+  // way. A whole hour. Without it the series starts at SERIES_START of services/forecastService.ts
+  forecastStart?: number
 }
 
 export const TRACKED_GAMES: GameConfig[] = [
@@ -39,5 +42,5 @@ export const TRACKED_GAMES: GameConfig[] = [
   { appid: 4000, name: 'Garry\'s Mod' },
   { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true, farmLimits: { maxPlayers: 65, manyServers: 20 } },
   { appid: 440, name: 'Team Fortress 2' },
-  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', farmLimits: { maxPlayers: 65, manyServers: 100 }, copiesOnce: true, fastGrowing: false },
+  { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', splitOnLimit: true, farmLimits: { maxPlayers: 65, manyServers: 100 }, copiesOnce: true, fastGrowing: false, forecastStart: Date.parse('2027-01-03T00:00:00Z') },
 ]
