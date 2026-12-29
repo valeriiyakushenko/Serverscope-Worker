@@ -24,7 +24,7 @@ function mockTransactions(t: TestContext, query: (sql: string, p: any[]) => Prom
 
 // The whole job with Steam and the database replaced
 interface Collected { log: string[]; farms: any[][]; saved: string[]; games: Map<number, number[]>; regions: any[][]; maps: any[][]; starts: Date[] }
-async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number; players?: unknown[] } = {}): Promise<Collected> {
+async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number; players?: unknown[]; cs16?: string[] } = {}): Promise<Collected> {
   const got: Collected = { log: [], farms: [], saved: [], games: new Map(), regions: [], maps: [], starts: [] }
   process.env.STEAM_API_KEY = 'test'
   t.mock.timers.enable({ apis: ['Date'], now: at(over.slot ?? 0) })
@@ -40,6 +40,7 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
     const copies = [5, 9, 6].map((players, i) => server(`192.0.2.${10 + i}`, 27015, players, 'ALPHA.EXAMPLE | 1', i))
     const servers = appid === 240 ? [...farm, farm[0], server('192.0.2.2', 27015)]
       : appid === 730 ? [server('192.0.2.3', 27015, 66), server('192.0.2.4', 27015), ...copies] : [server('192.0.2.3', 27015)]
+    if (appid === 10 && over.cs16) servers.splice(0, 1, ...over.cs16.map((ip) => server(ip, 27015, 2, 'server', ip.startsWith('169.254.') ? 5 : 3)))
     // servers whose number of players is not a number, one of them in a copy network
     servers.push(...(over.players ?? []).map((players, i) => ({ ...server(`192.0.2.${20 + i}`, 27015, 0, i === 0 ? 'ALPHA.EXAMPLE | 1' : 'server'), players })))
     return { data: { response: { servers: (servers as Array<{ addr: string }>).filter((s) => !left.includes(s.addr.split(':')[0])) } } }
@@ -51,7 +52,7 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
     if (sql.startsWith('SELECT 1 FROM online_raw')) return over.collected ? [{}] : []
     if (sql.startsWith('UPDATE games')) { got.log.push(`saved ${p[3]}`); got.games.set(p[3], [p[0], p[1]]) }
     if (sql.startsWith('INSERT INTO online_records')) got.log.push(`points ${p[0]}`)
-    if (sql.startsWith('UPDATE servers')) return [[], 0]
+    if (sql.startsWith('UPDATE servers')) { got.log.push(`offline ${p[0]}`); return [[], 0] }
     return []
   })
   mockTransactions(t, async (sql, p) => {
@@ -67,6 +68,7 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
   await runCollectJob()
   return got
 }
+const farmsOf = (got: Collected, appid: number): any[] => got.farms.find((p) => p[0] === appid)!
 const place = (rows: any[][], appid: number): unknown => rows.filter((p) => p[1].includes(appid)).map((p) => p.slice(2))
 
 test('failing farm tables: every point is saved except those of farms that are not stored, and no totals are made', async (t) => {
@@ -85,15 +87,16 @@ test('failing farm tables: every point is saved except those of farms that are n
     return sql.startsWith('DELETE') ? [[], 0] : sql.startsWith('INSERT INTO storage_state AS s') ? [{}] : []
   })
   await closeFarmDays(at(HOUR_MS / 2))
-  assert.deepEqual(waited, [240, 730])
+  assert.deepEqual(waited, [10, 240, 730])
 })
 
 test('marks come before the totals, and farms and copies do not enter them', async (t) => {
-  const { log, farms, games, saved, regions, maps, starts } = await collect(t, { slot: HOUR_MS / 2 })
+  const got = await collect(t, { slot: HOUR_MS / 2 })
+  const { log, games, saved, regions, maps, starts } = got
   assert.deepEqual(log.slice(0, 2), ['close days', `steam ${TRACKED_GAMES[0].appid}`])
-  assert.deepEqual(log.filter((l) => l.startsWith('farms')), ['farms 240', 'farms 730'])
-  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'farms 240', 'points 240', 'saved 240'])
-  assert.deepEqual(farms[0].slice(2), [['192.0.2.1', '192.0.2.2'], [60, 1], [120, 2]]) // the whole answer
+  assert.deepEqual(log.filter((l) => l.startsWith('farms')), ['farms 10', 'farms 240', 'farms 730'])
+  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'farms 240', 'points 240', 'offline 240', 'saved 240'])
+  assert.deepEqual(farmsOf(got, 240).slice(2), [['192.0.2.1', '192.0.2.2'], [60, 1], [120, 2]]) // the whole answer
 
   assert.deepEqual(games.get(240), [2, 1])
   assert.deepEqual(saved.filter((s) => s.startsWith('240')), ['240 192.0.2.2'])
@@ -109,8 +112,8 @@ test('marks come before the totals, and farms and copies do not enter them', asy
 
 test('a server without a valid number of players counts as 0 players everywhere', async (t) => {
   const { farms, games, regions, maps } = await collect(t, { slot: HOUR_MS, players: [undefined, null, 'x', -1, 1.5, NaN] })
-  assert.deepEqual(farms.map((p) => p[4].slice(-6)), [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]])
-  assert.deepEqual(farms.map((p) => p[3].slice(-6)), [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]])
+  assert.equal(farms.length, 3)
+  for (const p of farms) assert.deepEqual([p[3].slice(-6), p[4].slice(-6)], [[1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]])
   assert.deepEqual(games.get(240), [2, 7])
   assert.deepEqual(games.get(730), [7, 7]) // the middle of the copies with 0, 5, 6 and 9 players has 5
   for (const rows of [...regions, ...maps]) assert.ok(rows[3].every(Number.isInteger), JSON.stringify(rows))
@@ -140,9 +143,38 @@ test('a game with excludeFarms does not ask for the addresses marked before', as
   const game = TRACKED_GAMES.find((g) => g.appid === 240)!
   game.excludeFarms = true
   t.after(() => { delete game.excludeFarms })
-  const { log, farms, games, saved } = await collect(t, { slot: 2 * HOUR_MS }) // the farm was marked by the tests above
+  const got = await collect(t, { slot: 2 * HOUR_MS }) // the farm was marked by the tests above
+  const { log, games, saved } = got
   assert.deepEqual(log.filter((l) => l.startsWith('without')), ['without 192.0.2.1'])
-  assert.deepEqual(farms[0].slice(2), [['192.0.2.2'], [1], [2]]) // no count of the farm: its mark is not made longer
+  assert.deepEqual(farmsOf(got, 240).slice(2), [['192.0.2.2'], [1], [2]]) // no count of the farm: its mark is not made longer
   assert.deepEqual(games.get(240), [2, 1])
   assert.deepEqual(saved.filter((s) => s.startsWith('240')), ['240 192.0.2.2'])
+})
+
+test('servers on 169.254.* are left out only where the game says so, and still count in the size of the answer', async (t) => {
+  const real = (n: number): string[] => Array.from({ length: n }, (_, i) => `198.51.100.${i}`)
+  const linkLocal = (n: number): string[] => Array.from({ length: n }, (_, i) => `169.254.7.${i}`)
+  const one = async (hour: number, cs16: string[]): Promise<Collected> => {
+    t.mock.timers.reset()
+    return collect(t, { slot: hour * HOUR_MS, cs16 })
+  }
+  const first = await one(10, [...real(4), ...linkLocal(6)])
+  assert.deepEqual(first.saved.filter((s) => s.startsWith('10 ')), real(4).map((ip) => `10 ${ip}`))
+  assert.deepEqual(first.games.get(10), [8, 4])
+  assert.deepEqual(place(first.maps, 10), [[['map 3'], [8], [4]]])
+  assert.deepEqual(place(first.regions, 10), [[[3, 5], [8, 0], [4, 0]]]) // collected, but nobody there counts
+  assert.equal(farmsOf(first, 10)[2].length, 10) // the farm rule takes the whole answer
+
+  // 4 of 10 servers: a cut answer, although every server that is saved is still there
+  assert.ok(!(await one(10.25, real(4))).log.includes('offline 10'))
+  // 1 server to save instead of 4, but the answer is as long as before
+  assert.ok((await one(10.5, [...real(1), ...linkLocal(9)])).log.includes('offline 10'))
+  // nothing to save: the collection still happened
+  const none = await one(10.75, linkLocal(10))
+  assert.deepEqual([none.games.get(10), place(none.regions, 10)], [[0, 0], [[[5], [0], [0]]]])
+
+  const game = TRACKED_GAMES.find((g) => g.appid === 10)!
+  game.skipLinkLocal = false
+  t.after(() => { game.skipLinkLocal = true })
+  assert.deepEqual((await one(12, linkLocal(2))).games.get(10), [4, 2])
 })

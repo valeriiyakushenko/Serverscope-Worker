@@ -9,7 +9,7 @@ export const RULE_CLASS: Record<Rule, FlagClass> = {
 }
 
 export const RULES = {
-  capRatio: 1.2, capExtra: 2, capSkipGames: [252490], engineLimit: { 240: 65, 730: 65 } as Record<number, number>,
+  capRatio: 1.2, capExtra: 2, capSkipGames: [252490], engineLimit: { 10: 32, 240: 65, 730: 65 } as Record<number, number>,
   capPoints: 4, flatRange: 1, flatShare: 0.95, botShare: 0.8, botMin: 1,
 }
 

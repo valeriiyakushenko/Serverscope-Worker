@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { dayRules, gameEvents, robustZ, spikeFlags } from './anomaly'
+import { dayRules, gameEvents, isOver, robustZ, spikeFlags } from './anomaly'
 
 // Reference calculation of the rules author
 const REF = join(__dirname, '../../test-reference')
@@ -39,6 +39,13 @@ test('rules a-c match the reference day', () => {
     close(d.botShare, share, `${what} bot share`)
     close(d.botsMean, mean, `${what} bots per collection`)
   }
+})
+
+test('no server can hold more players than its engine, whatever limit it reports', () => {
+  for (const [appid, limit] of [[10, 32], [240, 65], [730, 65]]) {
+    assert.deepEqual([isOver(appid, limit, 255), isOver(appid, limit + 1, 255)], [false, true])
+  }
+  assert.equal(isOver(440, 200, 255), false)
 })
 
 test('rule d matches the reference series', () => {

@@ -70,6 +70,8 @@ function parseServer(s: SteamServer, now: Date): ParsedServer | null {
   }
 }
 
+const isLinkLocal = (ip: string): boolean => ip.startsWith('169.254.')
+
 async function upsertServers(parsed: ParsedServer[]): Promise<void> {
   const serverRepo = AppDataSource.getRepository(Server)
 
@@ -111,8 +113,8 @@ async function markMissingOffline(appid: number, now: Date): Promise<void> {
 
 // A failed request never reaches here (throws in collectGame); an empty response returns below without marking.
 // fetched = the request did not reach the limit; farms = undefined for a game without them.
-// Points are saved for every server but those of `dropFarms`. The totals (games, maps, regions) take only the servers
-// that count: not on a marked address, and one per name of a copy network
+// Points are saved for every server but those of `dropFarms` and `skipLinkLocal`. The totals (games, maps, regions) take
+// only the servers that count: saved, not on a marked address, and one per name of a copy network
 export async function processServers(steamServers: SteamServer[], game: GameConfig, fetched: boolean, farms?: SlotFarms): Promise<void> {
   const { appid } = game
   if (!steamServers.length) {
@@ -124,15 +126,21 @@ export async function processServers(steamServers: SteamServer[], game: GameConf
   const all = steamServers
     .map((s) => parseServer(s, now))
     .filter((s): s is ParsedServer => s !== null)
-  const real = farms ? all.filter((s) => !farms.marked.has(s.ip)) : all
-  const parsed = game.dropFarms ? real : all
+  const taken = (list: ParsedServer[]): ParsedServer[] => (game.skipLinkLocal ? list.filter((s) => !isLinkLocal(s.ip)) : list)
+  const notFarms = farms ? all.filter((s) => !farms.marked.has(s.ip)) : all
+  const real = taken(notFarms)
+  const listed = game.dropFarms ? notFarms : all
+  const parsed = taken(listed)
 
-  logger.info(`Parsed ${all.length}/${steamServers.length} valid servers${parsed === all ? '' : `, ${all.length - parsed.length} on marked addresses not saved`}`)
+  logger.info(`Parsed ${all.length}/${steamServers.length} valid servers`
+    + (game.dropFarms ? `, ${all.length - listed.length} on marked addresses not saved` : '')
+    + (game.skipLinkLocal ? `, ${listed.length - parsed.length} on 169.254.* addresses not saved` : ''))
 
   const recent = (recentSizes.get(appid) ?? []).filter((r) => r.at > now.getTime() - SIZES_KEPT_MS)
-  recentSizes.set(appid, [...recent, { at: now.getTime(), size: parsed.length }])
+  recentSizes.set(appid, [...recent, { at: now.getTime(), size: listed.length }])
+  // sizes include the 169.254.* servers that are not saved: they are a part of the answer.
   // complete = the list is the whole set of non-empty servers, so a server missing from it is offline
-  const complete = fetched && !isCutShort(parsed.length, recent.map((r) => r.size))
+  const complete = fetched && !isCutShort(listed.length, recent.map((r) => r.size))
   const top = await readTopServers(appid)
 
   await upsertServers(parsed)
