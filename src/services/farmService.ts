@@ -196,6 +196,17 @@ async function saveCollection(appid: number, collection: Collection, marksOnly =
   return error === undefined
 }
 
+// The addresses marked at the slot, those with the most servers first. When the tables do not answer, the last known marks
+// are taken; a list that is too short costs only extra requests
+export const markedAddresses = (appid: number, slot: Date): Promise<string[]> => inTurn(async () => {
+  let marks = remembered.get(appid)
+  if (marks === undefined) {
+    await guarded(`reading the marks of appid ${appid}`, async (db) => { marks = await readMarks(db, appid, slot.getTime()) })
+  }
+  const perSlot = (m: StoredMark): number => m.servers / m.slots
+  return [...(marks?.values() ?? [])].filter((m) => isMarked(m, slot.getTime())).sort((a, b) => perSlot(b) - perSlot(a)).map((m) => m.ip)
+})
+
 // In the order of the collections: marks cannot be set backwards
 async function savePending(appid: number): Promise<boolean> {
   const queue = pending.get(appid) ?? []

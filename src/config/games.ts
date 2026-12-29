@@ -15,6 +15,9 @@ export interface GameConfig {
   farmLimits?: FarmLimits
   // do not save the servers of marked addresses: a farm of this game can bring over 100 000 of them
   dropFarms?: boolean
+  // leave the addresses of farms out of the request itself, so that they do not push real servers out of the answer.
+  // Works together with splitOnLimit, farmLimits and dropFarms
+  excludeFarms?: boolean
   // the names of COPY_NETWORKS count once in this game
   copiesOnce?: boolean
   // false switches off the list of fast growing servers of this game

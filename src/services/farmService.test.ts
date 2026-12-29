@@ -8,7 +8,7 @@ import { Pool } from 'pg'
 
 import { AppDataSource } from '../config/database'
 import { FarmLimits, TRACKED_GAMES } from '../config/games'
-import { closeFarmDays, farmsSaved, recordFarms } from './farmService'
+import { closeFarmDays, farmsSaved, markedAddresses, recordFarms } from './farmService'
 import { AddressCount, FARM, StoredMark } from './farms'
 import { DAY_MS, HOUR_MS } from './storagePartitions'
 import { enableStorage, runStorageJob } from './storageService'
@@ -372,4 +372,40 @@ test('a real connection that stops answering is closed, and the next step takes 
     await pool.end()
     server.close()
   }
+})
+
+test('addresses to leave out of a request: marked at the slot, the largest first', async (t) => {
+  const db = fakeTables(t)
+  const appid = 999_001 // not seen by the other tests: nothing is remembered about it
+  const limits = limitsOf(730)
+  db.failOn('farm_')
+  assert.deepEqual(await markedAddresses(appid, at(0)), []) // the tables do not answer and nothing is known yet
+  db.failOn(null)
+
+  await recordFarms(appid, limits, answer(['192.0.2.1', 100, 500, 24], ['192.0.2.2', 1, 70, 70]), at(0))
+  await recordFarms(appid, limits, answer(['192.0.2.3', 300, 300, 1], ['192.0.2.4', 5, 9, 9]), at(HOUR_MS))
+  assert.deepEqual(await markedAddresses(appid, at(2 * HOUR_MS)), ['192.0.2.3', '192.0.2.1', '192.0.2.2'])
+  // the first two marks run out: their addresses are asked for again
+  assert.deepEqual(await markedAddresses(appid, at(FARM.keepMs - 1)), ['192.0.2.3', '192.0.2.1', '192.0.2.2'])
+  assert.deepEqual(await markedAddresses(appid, at(FARM.keepMs)), ['192.0.2.3'])
+
+  // a collection without the addresses left out does not make their marks longer
+  await recordFarms(appid, limits, answer(['192.0.2.4', 5, 9, 9]), at(3 * HOUR_MS))
+  assert.deepEqual(await markedAddresses(appid, at(HOUR_MS + FARM.keepMs)), [])
+  // a failure of the tables changes nothing: the last known marks are used
+  db.failOn('farm_')
+  assert.deepEqual(await markedAddresses(appid, at(FARM.keepMs)), ['192.0.2.3'])
+})
+
+test('after a restart the marks are read from the table; a mark of a day counts by its servers in one collection', async (t) => {
+  fakeTables(t)
+  const runner = AppDataSource.createQueryRunner
+  const mark = (ip: string, slots: number, servers: number): object =>
+    ({ ip, started_at: at(0), until: at(DAY_MS), reason: slots > 1 ? 'day_one' : 'many', slots, servers, players: servers, playersMax: null })
+  const query = async (sql: string): Promise<unknown> => (sql.includes('FROM farm_marks') ? [mark('192.0.2.1', 96, 96 * 30), mark('192.0.2.2', 1, 150)] : [])
+  AppDataSource.createQueryRunner = (() => ({
+    connect: async () => undefined, manager: { transaction: async (run: (db: unknown) => Promise<void>) => run({ query }) }, release: async () => {},
+  })) as unknown as typeof runner
+  t.after(() => { AppDataSource.createQueryRunner = runner })
+  assert.deepEqual(await markedAddresses(999_002, at(HOUR_MS)), ['192.0.2.2', '192.0.2.1'])
 })

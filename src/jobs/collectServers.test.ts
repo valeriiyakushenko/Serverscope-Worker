@@ -1,8 +1,10 @@
-import { mock, test } from 'node:test'
+import { TestContext, mock, test } from 'node:test'
 import assert from 'node:assert/strict'
 import axios from 'axios'
 
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
+import type { GameConfig } from '../config/games'
+import { countAddresses, slotReason } from '../services/farms'
 import { fetchGameServers, splitNode } from './collectServers'
 
 type Node = Parameters<typeof splitNode>[0]
@@ -19,6 +21,7 @@ function matchesCondition(s: SteamServer, key: string, value: string): boolean {
   if (key === 'region') return String(s.region) === value
   if (key === 'map') return s.map === value
   if (key === 'gametype') return s.gametype.split(',').includes(value)
+  if (key === 'gameaddr') return s.addr.startsWith(`${value}:`)
   return true // appid, empty: the same for every server here
 }
 const matches = (node: Node, s: SteamServer): boolean => {
@@ -116,4 +119,85 @@ test('an answer of 9500 servers and more is split until the list is complete', a
   assert.deepEqual(await ask(oneMap), { requests: 14, found: 12_000, complete: true })
   // without the split the answer stays cut and is reported as incomplete
   assert.deepEqual(await ask(oneMap, { splitOnLimit: false }), { requests: 1, found: 10_000, complete: false })
+})
+
+// The filters of every request for the list, without the parts that never change
+async function askFor(t: TestContext, all: SteamServer[], over: Partial<GameConfig>, marked?: string[]): Promise<{ filters: string[]; found: SteamServer[]; complete: boolean }> {
+  process.env.STEAM_API_KEY = 'test'
+  t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
+  const get = mock.method(axios, 'get', fakeSteam(all))
+  const { servers: found, complete } = await fetchGameServers({ appid: 240, name: 'test', splitOnLimit: true, ...over }, marked)
+  get.mock.restore()
+  const filters = get.mock.calls.map((c) => new URL(String(c.arguments[0])).searchParams.get('filter')!)
+  assert.ok(filters.every((f) => f.startsWith('\\appid\\240') && f.endsWith('\\empty\\1')))
+  return { filters: filters.map((f) => f.slice('\\appid\\240'.length, -'\\empty\\1'.length)), found, complete }
+}
+const EXCLUDE = { excludeFarms: true, dropFarms: true, farmLimits: { maxPlayers: 65, manyServers: 100 } }
+const farm = (ip: string, n: number, over: Partial<SteamServer> = {}): SteamServer[] => servers(n, (i) => ({ addr: `${ip}:${20000 + i}`, players: 1, ...over }))
+const live = (n: number, over: Partial<SteamServer> = {}): SteamServer[] => servers(n, (i) => ({ players: 5, region: i % 8, ...over }))
+const onFarms = (list: SteamServer[]): number => list.filter((s) => s.addr.startsWith('192.0.2.')).length
+
+test('without excludeFarms the requests do not know about the marks', async (t) => {
+  const all = [...farm('192.0.2.1', 9_000), ...live(1_000)]
+  const { filters, complete } = await askFor(t, all, { ...EXCLUDE, excludeFarms: undefined, baseFilter: '\\dedicated\\1' }, ['192.0.2.1'])
+  assert.deepEqual(filters, [
+    '', '\\region\\0', '\\region\\1', '\\region\\2', '\\region\\3', '\\region\\4', '\\region\\5', '\\region\\6', '\\region\\7',
+    '\\nor\\8\\region\\0\\region\\1\\region\\2\\region\\3\\region\\4\\region\\5\\region\\6\\region\\7',
+  ].map((f) => `\\dedicated\\1${f}`))
+  assert.equal(complete, true)
+})
+
+test('marked addresses are left out of the request', async (t) => {
+  const all = [...farm('192.0.2.1', 20_000), ...farm('192.0.2.11', 50), ...live(1_000)]
+  const { filters, found, complete } = await askFor(t, all, EXCLUDE, ['192.0.2.1'])
+  assert.deepEqual(filters, ['\\nor\\1\\gameaddr\\192.0.2.1'])
+  assert.deepEqual([found.length, onFarms(found), complete], [1_050, 50, true]) // 192.0.2.11 is another address
+})
+
+test('without marks the farms are found in the cut answers and left out one after another', async (t) => {
+  const all = [...farm('192.0.2.1', 9_900), ...farm('192.0.2.2', 9_950), ...farm('192.0.2.3', 60), ...live(1_000)]
+  const { filters, found, complete } = await askFor(t, all, EXCLUDE)
+  assert.deepEqual(filters, ['', '\\nor\\2\\gameaddr\\192.0.2.1\\gameaddr\\192.0.2.2'])
+  assert.equal(complete, true)
+  assert.equal(found.length - onFarms(found), 1_000)
+  // every address left out has its reason in the result, so it gets its mark; the third one is too small for a farm
+  const counts = countAddresses(found)
+  assert.deepEqual(['192.0.2.1', '192.0.2.2', '192.0.2.3'].map((ip) => slotReason(counts.get(ip)!, EXCLUDE.farmLimits)), ['many', 'many', null])
+})
+
+test('no more than 280 addresses are left out, in one group with the conditions of the split', async (t) => {
+  const marked = Array.from({ length: 300 }, (_, i) => `198.51.${i >> 8}.${i & 255}`)
+  // the farm is found in the first answer, but there is no room for it: the list is split
+  const { filters, complete } = await askFor(t, [...farm('192.0.2.1', 9_000, { region: 1 }), ...live(1_600)], EXCLUDE, marked)
+  const addresses = marked.slice(0, 280).map((ip) => `\\gameaddr\\${ip}`).join('')
+  assert.equal(filters.length, 10)
+  assert.equal(filters[0], `\\nor\\280${addresses}`)
+  assert.equal(filters[1], `\\region\\0\\nor\\280${addresses}`)
+  assert.equal(filters[9], `\\nor\\288${[0, 1, 2, 3, 4, 5, 6, 7].map((r) => `\\region\\${r}`).join('')}${addresses}`)
+  assert.equal(complete, true)
+})
+
+test('a farm found in one part is left out of that part and of all the later ones', async (t) => {
+  // the first answer holds 60 servers of the farm, too few; region 3 shows the rest of it
+  const big = live(9_940, { region: 3 })
+  const all = [...farm('192.0.2.1', 60, { region: 0 }), ...big, ...farm('192.0.2.1', 200, { region: 3 }).map((s, i) => ({ ...s, addr: `192.0.2.1:${30000 + i}` }))]
+  const { filters, found, complete } = await askFor(t, all, EXCLUDE)
+  const without = '\\gameaddr\\192.0.2.1'
+  assert.deepEqual(filters.slice(4, 6), ['\\region\\3', `\\region\\3\\nor\\1${without}`])
+  assert.ok(filters.slice(5).every((f) => f.includes(without)))
+  assert.equal(found.length - onFarms(found), 9_940)
+  assert.equal(complete, false) // one map without tags: nothing is left to split by
+})
+
+test('looking for farms stays within the 100 requests', async (t) => {
+  process.env.STEAM_API_KEY = 'test'
+  t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
+  // every answer is at the limit and shows one more farm: the same 100 servers listed many times
+  let n = 0
+  const get = t.mock.method(axios, 'get', async () => {
+    const one = farm(`192.0.2.${n++}`, 100)
+    return { data: { response: { servers: Array.from({ length: 9_500 }, (_, i) => one[i % 100]) } } }
+  })
+  const { complete } = await fetchGameServers({ appid: 240, name: 'test', splitOnLimit: true, ...EXCLUDE })
+  assert.deepEqual([get.mock.callCount(), complete], [100, false])
 })
