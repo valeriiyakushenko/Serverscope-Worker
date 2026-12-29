@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import axios from 'axios'
 
 import { STEAM_API_LIMIT, SteamServer } from '../api/steamClient'
-import type { GameConfig } from '../config/games'
+import { GameConfig, TRACKED_GAMES } from '../config/games'
 import { countAddresses, slotReason } from '../services/farms'
+import { logger } from '../logger'
 import { fetchGameServers, splitNode } from './collectServers'
 
 type Node = Parameters<typeof splitNode>[0]
@@ -136,6 +137,24 @@ const EXCLUDE = { excludeFarms: true, dropFarms: true, farmLimits: { maxPlayers:
 const farm = (ip: string, n: number, over: Partial<SteamServer> = {}): SteamServer[] => servers(n, (i) => ({ addr: `${ip}:${20000 + i}`, players: 1, ...over }))
 const live = (n: number, over: Partial<SteamServer> = {}): SteamServer[] => servers(n, (i) => ({ players: 5, region: i % 8, ...over }))
 const onFarms = (list: SteamServer[]): number => list.filter((s) => s.addr.startsWith('192.0.2.')).length
+
+test('Counter-Strike 1.6 asks for one version without the marked addresses, and the log keeps only the start of a long filter', async (t) => {
+  process.env.STEAM_API_KEY = 'test'
+  const get = t.mock.method(axios, 'get', async () => ({ data: { response: { servers: live(3) } } }))
+  const info = t.mock.method(logger, 'info', () => {})
+  const game = TRACKED_GAMES.find((g) => g.appid === 10)!
+  const marked = Array.from({ length: 66 }, (_, i) => `192.0.2.${i}`)
+  assert.equal((await fetchGameServers(game, marked)).complete, true)
+
+  const filter = new URL(String((get.mock.calls[0].arguments as unknown[])[0])).searchParams.get('filter')!
+  assert.equal(get.mock.callCount(), 1)
+  assert.equal(filter, `\\appid\\10\\version_match\\1.1.2.7/Stdio\\nor\\66${marked.map((ip) => `\\gameaddr\\${ip}`).join('')}\\empty\\1`)
+  const line = String(info.mock.calls[0].arguments[0])
+  assert.ok(line.includes(filter.slice(0, 300)) && line.includes(`${filter.length} characters`) && line.length < 400, line)
+
+  await fetchGameServers({ appid: 240, name: 'test' })
+  assert.ok(info.mock.calls.some((c) => String(c.arguments[0]).includes('(filter: \\appid\\240\\empty\\1)'))) // a short one as it is
+})
 
 test('without excludeFarms the requests do not know about the marks', async (t) => {
   const all = [...farm('192.0.2.1', 9_000), ...live(1_000)]

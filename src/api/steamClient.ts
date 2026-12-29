@@ -32,6 +32,10 @@ const STEAM_API_URL = 'https://api.steampowered.com/IGameServersService/GetServe
 
 export const STEAM_API_LIMIT = 10_000
 
+// a filter that leaves farms out is up to 8 KB long, almost all of it addresses
+const LOGGED_FILTER = 300
+const shortFilter = (f: string): string => (f.length > LOGGED_FILTER ? `${f.slice(0, LOGGED_FILTER)}… ${f.length} characters` : f)
+
 export async function fetchSteamServers(appid: number, extraFilter = ''): Promise<SteamServer[]> {
   const apiKey = process.env.STEAM_API_KEY
   if (!apiKey) {
@@ -45,7 +49,7 @@ export async function fetchSteamServers(appid: number, extraFilter = ''): Promis
     limit: String(STEAM_API_LIMIT),
   })
 
-  logger.info(`[appid:${appid}] Fetching servers (filter: ${filter})...`)
+  logger.info(`[appid:${appid}] Fetching servers (filter: ${shortFilter(filter)})...`)
 
   const response = await axios.get<SteamApiResponse>(
     `${STEAM_API_URL}?${params}`,

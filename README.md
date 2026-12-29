@@ -8,7 +8,7 @@
 ![Docker](https://img.shields.io/badge/Docker-image-2496ED?logo=docker&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-The Worker is a background service. Every 15 minutes it collects the list of game servers for 15 Steam games, then keeps the online history, ranks the servers once a day and forecasts online for the week ahead.
+The Worker is a background service. Every 15 minutes it collects the list of game servers for 16 Steam games, then keeps the online history, ranks the servers once a day and forecasts online for the week ahead.
 
 **Live site: [serverscope.org](https://serverscope.org)**
 
@@ -38,7 +38,9 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 
 **Gets the full list when one game still hits the limit.** Even with only non-empty servers, Counter-Strike: Source returns 10,000. For that game the Worker splits the request into parts that do not overlap: by region, then by the most common map, then by a tag that halves the part. It stops when no part reaches the limit, or after 100 requests, and merges the answers by address. On 18 Nov 2026 this took 48 requests and 92 s. Of 120,929 servers, 120,738 on 286 IPs were farms and 191 real servers remained.
 
-**Leaves farms out of the totals.** In Counter-Strike 2 and Counter-Strike: Source some IPs list servers with invented players. The Worker marks such an IP for 7 days when one answer shows an impossible player count, too many servers, or many servers that are all full, or when a whole day looks invented: every server full, or one player on each. Marked servers do not enter the online of the game, its maps and regions, the ratings, forecasts and events. Counter-Strike 2 farms are still saved and can be found by search. Farms of Counter-Strike: Source are not saved, only counted.
+**Leaves farms out of the totals.** In Counter-Strike 2, Counter-Strike: Source and Counter-Strike 1.6 some IPs list servers with invented players. The Worker marks such an IP for 7 days when one answer shows an impossible player count, too many servers, or many servers that are all full, or when a whole day looks invented: every server full, or one player on each. Marked servers do not enter the online of the game, its maps and regions, the ratings, forecasts and events. Counter-Strike 2 farms are still saved and can be found by search. Farms of Counter-Strike: Source are not saved, only counted. Farms of Counter-Strike 1.6 are also left out of the request to Steam, so that they do not push real servers out of the answer.
+
+**Asks for one version of Counter-Strike 1.6.** Without it the farms of the game fill the answer. Servers of other versions are not in the list. Servers on `169.254.*` addresses are not saved either: such an address lives for less than a day.
 
 **Counts one server once.** Some networks show one server under several addresses with the same name. In Counter-Strike 2 such a name counts once in the totals and has one place in rating v2. The networks are listed in `COPY_NETWORKS`.
 
@@ -82,7 +84,7 @@ Both were tested on Rust data from 4 Dec 2026 by inserting a fake server. A serv
 
 A hard rule that fires on at least 2 of the last 7 days sets $\pi = 1$: the v2 score becomes 0 and the server goes to the end of the list. `flat` days with 1–3 players do not count, because a small server can honestly stand still. Soft flags only explain what happened and do not change the rating.
 
-**Forecasts online for 168 hours.** Right after the rating, the Worker forecasts each of the 15 games and the top 100 servers of each game by rating v2. It uses four models: seasonal naive with a daily and a weekly season (SN24, SN168), and additive Holt–Winters with the same seasons (HW24, HW168):
+**Forecasts online for 168 hours.** Right after the rating, the Worker forecasts each of the 16 games and the top 100 servers of each game by rating v2. It uses four models: seasonal naive with a daily and a weekly season (SN24, SN168), and additive Holt–Winters with the same seasons (HW24, HW168):
 
 ```math
 \hat y_{T+k} = \max\bigl(0,\ \ell_T + k\,b_T + s_{(T+k) \bmod m}\bigr), \qquad m \in \{24, 168\}
@@ -92,7 +94,7 @@ The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204
 
 ![DayZ: 6-day forecast of HW168 and SN24 against the actual online](docs/forecast-dayz.png)
 
-**Finds fast-growing servers.** After the forecasts the Worker compares each server's average online of the last 3 days with its best 3 days of the 5 weeks that ended a week ago. A server gets on the list when it grew at least 1.5 times and still keeps the level. It is a separate list and does not change the rating. Counter-Strike 2 is left out, because boosted servers got into its list.
+**Finds fast-growing servers.** After the forecasts the Worker compares each server's average online of the last 3 days with its best 3 days of the 5 weeks that ended a week ago. A server gets on the list when it grew at least 1.5 times and still keeps the level. It is a separate list and does not change the rating. Counter-Strike 2 is left out, because boosted servers got into its list, and so is Counter-Strike 1.6: it was added later and has no earlier weeks to compare with.
 
 **Records events for webhooks.** The Worker writes an event when a top-100 server of a game goes offline or comes back, when a server enters the top 10 of rating v2, and when an anomaly flag becomes active. The BackEnd delivers these events to subscribers. If Steam returns a list more than a quarter shorter than the largest one of the last hour, the Worker treats it as cut short and marks no server offline.
 
@@ -102,7 +104,7 @@ The smoothing parameters $(\alpha, \beta, \gamma)$ are picked from a grid of 204
 
 | When (UTC) | Job |
 |---|---|
-| every 15 min | collect all 15 games |
+| every 15 min | collect all 16 games |
 | after the `:00` collection | 24-hour chart caches, then rollups and partition drops |
 | 00:10 daily | rating v1, anomaly flags, rating v2, forecasts for games and top-100 servers, then fast-growing servers |
 
@@ -116,7 +118,7 @@ cd Serverscope-Worker
 npm ci
 cp .env.example .env               # fill in the database and the Steam key
 npm run build
-node dist/scripts/seedGames.js     # runs migrations, adds the 15 games
+node dist/scripts/seedGames.js     # runs migrations, adds the 16 games
 npm start                          # first collection at the next quarter hour
 ```
 
@@ -157,7 +159,7 @@ Development happens in `dev`. A push to `main` is a deploy: [GitHub Actions](.gi
 <details>
 <summary><b>Tracked games</b></summary>
 
-DayZ, Rust, Arma 3, Unturned, Valheim, Enshrouded, 7 Days to Die, Hell Let Loose, Soulmask, V Rising, ARK: Survival Evolved, Garry's Mod, Counter-Strike: Source, Team Fortress 2, Counter-Strike 2. The list is in [`src/config/games.ts`](src/config/games.ts).
+DayZ, Rust, Arma 3, Unturned, Valheim, Enshrouded, 7 Days to Die, Hell Let Loose, Soulmask, V Rising, ARK: Survival Evolved, Garry's Mod, Counter-Strike 1.6, Counter-Strike: Source, Team Fortress 2, Counter-Strike 2. The list is in [`src/config/games.ts`](src/config/games.ts).
 
 </details>
 
@@ -168,7 +170,7 @@ The Worker owns the schema of the collected data. It changes only through migrat
 
 | Table | What it holds |
 |---|---|
-| `games` | the 15 games, current players and servers, last 24 hours by hour |
+| `games` | the 16 games, current players and servers, last 24 hours by hour |
 | `servers` | one row per `(ip, query_port)`: name, map, players, bots, rank, online flag |
 | `online_records` | every 15-minute point (the old flat table, a source for repairs) |
 | `online_raw`, `online_hourly`, `online_daily`, `game_hourly`, `map_hourly`, `region_hourly` | the tiered history above |

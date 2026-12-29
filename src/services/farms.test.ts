@@ -107,13 +107,13 @@ test('a day checked late neither moves the start of a mark nor shortens it', () 
   assert.deepEqual(stopped, { start: DAY_MS, until: 2 * DAY_MS + FARM.keepMs, reason: 'day_full' })
 })
 
-test('the first condition gives the reason, in both games', () => {
-  for (const [appid, many] of [['240', 20], ['730', 100]] as const) {
+test('the first condition gives the reason, in every game with farms', () => {
+  for (const [appid, many, max] of [['10', 20, 32], ['240', 20, 65], ['730', 100, 65]] as const) {
     const reason = (servers: number, players: number, playersMax: number): string | null =>
       slotReason({ servers, players, playersMax }, limitsOf(appid))
-    assert.equal(reason(many, 30 * many, 66), 'max')
-    assert.equal(reason(many, 30 * many, 65), 'many')
-    assert.equal(reason(5, 150, 65), 'small_full')
-    assert.equal(reason(1, 65, 65), null)
+    assert.equal(reason(many, 30 * many, max + 1), 'max')
+    assert.equal(reason(many, 30 * many, max), 'many')
+    assert.equal(reason(5, 150, max), 'small_full')
+    assert.equal(reason(1, max, max), null)
   }
 })

@@ -9,6 +9,9 @@ export interface GameConfig {
   name: string
   // Steam filter appended to every request of this game, e.g. '\\dedicated\\1'
   baseFilter?: string
+  // do not save servers on 169.254.* addresses: such an address lives for less than a day, then the same server comes back
+  // under a new one and its history starts again
+  skipLinkLocal?: boolean
   // split any request that hits the 10k limit by region, then map, then gametype tag, until the list is complete
   splitOnLimit?: boolean
   // the game has farms: addresses whose servers report invented players. They are left out of every total and rating
@@ -37,6 +40,10 @@ export const TRACKED_GAMES: GameConfig[] = [
   { appid: 1604030, name: 'V Rising' },
   { appid: 346110, name: 'ARK: Survival Evolved' },
   { appid: 4000, name: 'Garry\'s Mod' },
+  {
+    appid: 10, name: 'Counter-Strike 1.6', baseFilter: '\\version_match\\1.1.2.7/Stdio', skipLinkLocal: true, splitOnLimit: true,
+    excludeFarms: true, dropFarms: true, farmLimits: { maxPlayers: 32, manyServers: 20 }, fastGrowing: false,
+  },
   { appid: 240, name: 'Counter-Strike: Source', splitOnLimit: true, dropFarms: true, farmLimits: { maxPlayers: 65, manyServers: 20 } },
   { appid: 440, name: 'Team Fortress 2' },
   { appid: 730, name: 'Counter-Strike 2', baseFilter: '\\nor\\1\\gametype\\hidden', farmLimits: { maxPlayers: 65, manyServers: 100 }, copiesOnce: true, fastGrowing: false },
