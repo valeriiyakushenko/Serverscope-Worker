@@ -24,7 +24,7 @@ function mockTransactions(t: TestContext, query: (sql: string, p: any[]) => Prom
 
 // The whole job with Steam and the database replaced
 interface Collected { log: string[]; farms: any[][]; saved: string[]; games: Map<number, number[]>; regions: any[][]; maps: any[][]; starts: Date[] }
-async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; slot?: number; players?: unknown[]; cs16?: string[] } = {}): Promise<Collected> {
+async function collect(t: TestContext, over: { collected?: boolean; failing?: boolean; lost?: number; slot?: number; players?: unknown[]; cs16?: string[] } = {}): Promise<Collected> {
   const got: Collected = { log: [], farms: [], saved: [], games: new Map(), regions: [], maps: [], starts: [] }
   process.env.STEAM_API_KEY = 'test'
   t.mock.timers.enable({ apis: ['Date'], now: at(over.slot ?? 0) })
@@ -51,7 +51,12 @@ async function collect(t: TestContext, over: { collected?: boolean; failing?: bo
   t.mock.method(AppDataSource, 'query', async (sql: string, p: any[] = []) => {
     if (sql.startsWith('SELECT 1 FROM online_raw')) return over.collected ? [{}] : []
     if (sql.startsWith('UPDATE games')) { got.log.push(`saved ${p[3]}`); got.games.set(p[3], [p[0], p[1]]) }
-    if (sql.startsWith('INSERT INTO online_records')) got.log.push(`points ${p[0]}`)
+    assert.ok(!sql.includes('online_records'))
+    if (sql.includes('INSERT INTO online_raw')) {
+      got.log.push(`points ${p[0]}`)
+      if (p[0] === over.lost) throw new Error('no connection')
+      return [{ count: 1 }]
+    }
     if (sql.startsWith('UPDATE servers')) { got.log.push(`offline ${p[0]}`); return [[], 0] }
     return []
   })
@@ -117,6 +122,13 @@ test('a server without a valid number of players counts as 0 players everywhere'
   assert.deepEqual(games.get(240), [2, 7])
   assert.deepEqual(games.get(730), [7, 7]) // the middle of the copies with 0, 5, 6 and 9 players has 5
   for (const rows of [...regions, ...maps]) assert.ok(rows[3].every(Number.isInteger), JSON.stringify(rows))
+})
+
+test('a game whose points cannot be saved is left out of the totals, and the other games go on', async (t) => {
+  const { log, games, regions, maps } = await collect(t, { slot: HOUR_MS, lost: 240 })
+  assert.deepEqual(log.filter((l) => l.includes(' 240')), ['steam 240', 'farms 240', 'points 240', 'points 240', 'points 240'])
+  assert.deepEqual([place(regions, 240), place(maps, 240)], [[], []])
+  assert.deepEqual([...games.keys()].sort(), TRACKED_GAMES.map((g) => g.appid).filter((id) => id !== 240).sort())
 })
 
 test('a slot that is already collected is not added to the days again', async (t) => {

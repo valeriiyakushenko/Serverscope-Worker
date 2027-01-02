@@ -44,7 +44,7 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 
 **Counts one server once.** Some networks show one server under several addresses with the same name. In Counter-Strike 2 such a name counts once in the totals and has one place in rating v2. The networks are listed in `COPY_NETWORKS`.
 
-**Stores the history in tiers.** Each 15-minute point is written as it arrives. After the collection at the top of each hour, the Worker rolls the points up into hours, and finished days into days:
+**Stores the history in tiers.** Each 15-minute point is written as it arrives; a failed write is repeated twice. After the collection at the top of each hour, the Worker rolls the points up into hours, and finished days into days:
 
 | Table | One row | Kept | Partitioned |
 |---|---|---|---|
@@ -55,7 +55,7 @@ The Worker is the only part that calls Steam and writes collected data. The Back
 | `map_hourly` | game × map × hour | 90 days | by month |
 | `region_hourly` | game × region × hour | forever | — |
 
-Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which is still written as a source for repairs, held the same 30 days of 15-minute points in 7.9 GB. The online charts in the API and on the website are read from the tiers.
+Old data leaves by dropping a whole partition, never by `DELETE`, so cleanup leaves no dead rows to vacuum. Every rollup is idempotent and resumes from a stored watermark. On 12 Dec 2026 the tiers held the whole history at hourly resolution plus 48 hours of raw points in 2.6 GB. The old flat table, which is no longer written, held the same 30 days of 15-minute points in 7.9 GB. The online charts in the API and on the website are read from the tiers.
 
 **Ranks servers every day.** The places in the API and on the website come from rating v2 since 20 Dec 2026. Rating v1 is still computed: daily uptime, popularity and stability come from it. Both run after 00:10 UTC, separately for each game:
 
@@ -172,7 +172,7 @@ The Worker owns the schema of the collected data. It changes only through migrat
 |---|---|
 | `games` | the 16 games, current players and servers, last 24 hours by hour |
 | `servers` | one row per `(ip, query_port)`: name, map, players, bots, rank, online flag |
-| `online_records` | every 15-minute point (the old flat table, a source for repairs) |
+| `online_records` | the old flat table of 15-minute points, no longer written or read |
 | `online_raw`, `online_hourly`, `online_daily`, `game_hourly`, `map_hourly`, `region_hourly` | the tiered history above |
 | `storage_state` | how far each tier is rolled up |
 | `server_rankings` | rating v1, one row per server per day |

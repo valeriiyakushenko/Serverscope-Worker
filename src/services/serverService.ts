@@ -6,7 +6,7 @@ import type { GameConfig } from '../config/games'
 import { COPY_NETWORKS } from '../config/copyNetworks'
 import { countedOnce } from './copies'
 import type { SlotFarms } from './farmService'
-import { ServerPoint, addPlaces, writePoints } from './storageService'
+import { addPlaces, writePoints } from './storageService'
 import { readTopServers, saveEvents } from './eventService'
 import { isCutShort, statusEvents } from './events'
 
@@ -88,19 +88,6 @@ async function upsertServers(parsed: ParsedServer[]): Promise<void> {
   }
 }
 
-// Copies the collection just saved by upsertServers: its servers are the ones last seen at this very moment. There is no
-// index on last_seen_at, so appid keeps the search within one game
-async function insertStats(appid: number, now: Date): Promise<ServerPoint[]> {
-  const points: ServerPoint[] = await AppDataSource.query(
-    `INSERT INTO online_records (server_id, players, bots, max_players, recorded_at)
-     SELECT id, players, bots, max_players, last_seen_at FROM servers WHERE appid = $1 AND last_seen_at = $2
-     RETURNING server_id AS "serverId", players, bots, max_players AS "maxPlayers"`,
-    [appid, now],
-  )
-  logger.info(`Inserted ${points.length} stats records`)
-  return points
-}
-
 // Online = present in the last successful Steam response for its game; empty and stopped servers are not told apart
 async function markMissingOffline(appid: number, now: Date): Promise<void> {
   const [, marked]: [unknown, number] = await AppDataSource.query(
@@ -144,7 +131,8 @@ export async function processServers(steamServers: SteamServer[], game: GameConf
   const top = await readTopServers(appid)
 
   await upsertServers(parsed)
-  await writePoints(await insertStats(appid, now), now)
+  // throws when the points are lost: then the maps and regions must not count this collection either
+  logger.info(`Inserted ${await writePoints(appid, now)} points`)
   // without the earlier marks a farm would pass for players: this collection is left out of the totals, which reads as
   // no data. The hourly totals of the game are made later from the points and the saved marks
   const totals = farms?.complete !== false

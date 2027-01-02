@@ -300,14 +300,16 @@ test('a day that cannot be closed: no totals and no rollup until its marks are k
   assert.equal(farmsSaved(), false)
   assert.equal((await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS))).complete, false)
   const read = t.mock.method(AppDataSource, 'query', async () => [{ name: 'hourly', done_until: at(DAY_MS - HOUR_MS) }, { name: 'daily', done_until: at(0) }])
+  const rolled = t.mock.method(AppDataSource, 'transaction', async () => {})
   enableStorage()
   t.mock.method(globalThis, 'setTimeout', (f: () => void) => { setImmediate(f) })
   await runStorageJob(at(DAY_MS))
-  assert.ok(read.mock.calls.every((c) => !String(c.arguments[0]).includes('INSERT'))) // hours are not rolled up
+  assert.ok(read.mock.calls.length > 0)
+  assert.equal(rolled.mock.callCount(), 0) // hours are not rolled up
 
   db.failOn(null)
   await runStorageJob(at(DAY_MS)) // tries again by itself, before the ratings need the hour
-  assert.ok(read.mock.calls.some((c) => String(c.arguments[0]).includes('INSERT INTO online_raw')))
+  assert.ok(rolled.mock.callCount() > 0)
   assert.equal(farmsSaved(), true)
   assert.deepEqual(await recordFarms(730, limitsOf(730), answer(['192.0.2.1', 20, 240, 24]), at(DAY_MS + HOUR_MS / 4)), { marked: new Set(['192.0.2.1']), complete: true })
 })

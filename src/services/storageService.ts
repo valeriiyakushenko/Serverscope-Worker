@@ -15,31 +15,31 @@ import {
   startOfHour,
 } from './storagePartitions'
 
-// Tiered storage next to online_records: 15-minute points for 48 hours, hourly rows for 90 days, daily rows and
+// Tiered storage: 15-minute points for 48 hours, hourly rows for 90 days, daily rows and
 // the hourly history of each game forever, plus hourly online by map (90 days) and by region (forever).
 // Old data leaves by dropping a whole partition, never by DELETE.
-// Nothing here may break the collection: every entry point logs its own failure and returns.
+// Nothing here may break the collection: every entry point logs its own failure and returns. The exception is writePoints:
+// without its points a collection of a game must not reach the totals either.
 
 const RAW_KEEP_MS = 48 * HOUR_MS
 const HOURLY_KEEP_MS = 90 * DAY_MS
 const FARM_ATTEMPTS = 6 // about 3 minutes after the 00:00 collection if the database answers: the ratings start at 00:10 and need the last hour
 const FARM_RETRY_MS = 30_000
+const WRITE_ATTEMPTS = 3
+const WRITE_RETRY_MS = 10_000 // 20 s per game at most: even when every game fails, the collection ends before the next one
 
-// $1 = recorded_at, $2..$5 = one array per column
-const INSERT_POINTS_SQL = `
-  INSERT INTO online_raw (recorded_at, server_id, players, bots, max_players)
-  SELECT $1, server_id, LEAST(players, 32767), LEAST(bots, 32767), LEAST(max_players, 32767)
-  FROM unnest($2::int[], $3::int[], $4::int[], $5::int[]) AS p (server_id, players, bots, max_players)
-  ON CONFLICT DO NOTHING`
-
-// shortcut: online_records still gets every point, so it repairs a failed write to online_raw;
-// when it goes away, drop this copy and take the first hour in loadState from online_raw
-const COPY_POINTS_SQL = `
-  INSERT INTO online_raw (recorded_at, server_id, players, bots, max_players)
-  SELECT recorded_at, server_id, LEAST(players, 32767), LEAST(bots, 32767), LEAST(max_players, 32767)
-  FROM online_records
-  WHERE recorded_at >= $1 AND recorded_at < $2
-  ON CONFLICT DO NOTHING`
+// Copies the collection just saved in servers: its servers are the ones last seen at this very moment ($2). There is no
+// index on last_seen_at, so appid ($1) keeps the search within one game
+const SAVE_POINTS_SQL = `
+  WITH saved AS (
+    INSERT INTO online_raw (recorded_at, server_id, players, bots, max_players)
+    SELECT last_seen_at, id, LEAST(players, 32767), LEAST(bots, 32767), LEAST(max_players, 32767)
+    FROM servers
+    WHERE appid = $1 AND last_seen_at = $2
+    ON CONFLICT DO NOTHING
+    RETURNING 1
+  )
+  SELECT COUNT(*)::int AS count FROM saved`
 
 const ROLL_SERVER_HOURS_SQL = `
   INSERT INTO online_hourly (hour, server_id, players_sum, bots_sum, players_max, samples)
@@ -135,7 +135,8 @@ const SET_STATE_SQL = `
   INSERT INTO storage_state (name, done_until) VALUES ($1, $2)
   ON CONFLICT (name) DO UPDATE SET done_until = EXCLUDED.done_until`
 
-// set once the migrations have run: without the tables every call below would only fill the log with errors
+// set once the migrations have run: without the tables the calls below would only fill the log with errors.
+// The points and their partitions do not wait for it: online_raw is older than any migration that can fail
 let ready = false
 export function enableStorage(): void {
   ready = true
@@ -160,9 +161,9 @@ async function createPartitions(parent: string, partitions: Partition[]): Promis
 
 // A point or an hourly row can only be written into a partition that exists: make today's and the next one ahead
 export async function ensurePartitions(now: Date): Promise<void> {
-  if (!ready) return
   try {
     await createPartitions('online_raw', dayPartitions('online_raw', now, new Date(now.getTime() + DAY_MS)))
+    if (!ready) return
     await createPartitions('online_hourly', monthPartitions('online_hourly', now, new Date(now.getTime() + 31 * DAY_MS)))
     await createPartitions('map_hourly', monthPartitions('map_hourly', now, new Date(now.getTime() + 31 * DAY_MS)))
   } catch (err: unknown) {
@@ -170,26 +171,20 @@ export async function ensurePartitions(now: Date): Promise<void> {
   }
 }
 
-export interface ServerPoint {
-  serverId: number
-  players: number
-  bots: number
-  maxPlayers: number
-}
-
-// The points of one collection of one game
-export async function writePoints(points: ServerPoint[], recordedAt: Date): Promise<void> {
-  if (!ready) return
-  try {
-    await AppDataSource.query(INSERT_POINTS_SQL, [
-      recordedAt,
-      points.map((p) => p.serverId),
-      points.map((p) => p.players),
-      points.map((p) => p.bots),
-      points.map((p) => p.maxPlayers),
-    ])
-  } catch (err: unknown) {
-    logger.error(`Storage: writing points to online_raw failed: ${errorText(err)}`)
+// The points of one collection of one game, taken from servers. There is no other copy of them, so they are written also
+// when the migrations failed, and a failed write is repeated. Throws when every attempt failed: the collection is lost
+export async function writePoints(appid: number, recordedAt: Date): Promise<number> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await createPartitions('online_raw', dayPartitions('online_raw', recordedAt, recordedAt))
+      const [row] = await AppDataSource.query<Array<{ count: number }>>(SAVE_POINTS_SQL, [appid, recordedAt])
+      return row.count
+    } catch (err: unknown) {
+      const text = `Storage: writing points of appid ${appid} failed (attempt ${attempt} of ${WRITE_ATTEMPTS}): ${errorText(err)}`
+      if (attempt === WRITE_ATTEMPTS) throw new Error(text)
+      logger.warn(text)
+      await new Promise((resolve) => setTimeout(resolve, WRITE_RETRY_MS))
+    }
   }
 }
 
@@ -223,12 +218,12 @@ async function readState(): Promise<Map<string, Date>> {
   return new Map(rows.map((r) => [r.name, r.done_until]))
 }
 
-// First run: the levels start at the first point ever collected, so the whole history is rolled up, not only new hours
+// First run: the levels start at the first point collected, not at the current hour
 async function loadState(now: Date): Promise<{ hourly: Date; daily: Date }> {
   let state = await readState()
   if (!state.has('hourly') || !state.has('daily')) {
     const [{ min }] = await AppDataSource.query<Array<{ min: Date | null }>>(
-      'SELECT MIN(recorded_at) AS min FROM online_records',
+      'SELECT MIN(recorded_at) AS min FROM online_raw',
     )
     const origin = min ?? now
     await AppDataSource.query(
@@ -245,10 +240,7 @@ async function rollHours(from: Date, now: Date): Promise<Date> {
   const to = startOfHour(now)
   while (from.getTime() < to.getTime()) {
     const end = new Date(Math.min(from.getTime() + DAY_MS, to.getTime()))
-    await createPartitions('online_raw', dayPartitions('online_raw', from, end))
     await createPartitions('online_hourly', monthPartitions('online_hourly', from, end))
-    // fills what the double write missed (first run: the whole history; later: a collection whose write failed)
-    await AppDataSource.query(COPY_POINTS_SQL, [from, end])
     await AppDataSource.transaction(async (db) => {
       await db.query(ROLL_SERVER_HOURS_SQL, [from, end])
       await db.query(ROLL_GAME_HOURS_SQL, [from, end, COPY_NETWORKS])

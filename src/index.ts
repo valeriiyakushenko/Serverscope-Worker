@@ -52,13 +52,13 @@ async function bootstrap(): Promise<void> {
   if (COPY_NETWORKS.length === 0) logger.warn('COPY_NETWORKS is empty: every copy of a server is counted')
 
   // A failed migration must not stop the collection: missed 15-minute points cannot be collected later.
-  // Points keep going to online_records; the tiered storage and what reads it (charts, rankings) wait for the next start.
+  // Points keep going to online_raw; the rollups and what reads them (charts, rankings) wait for the next start.
   try {
     const applied = await AppDataSource.runMigrations()
     if (applied.length > 0) logger.info(`Migrations applied: ${applied.map((m) => m.name).join(', ')}`)
     enableStorage()
   } catch (err: unknown) {
-    logger.error(`Migrations failed, tiered storage is off: ${err instanceof Error ? err.message : String(err)}`)
+    logger.error(`Migrations failed, only points are saved until the next start: ${err instanceof Error ? err.message : String(err)}`)
   }
 
   // server charts run at the end of the hourly collection under its lock: on their own schedule a slow collection
